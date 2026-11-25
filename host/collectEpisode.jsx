@@ -12,36 +12,42 @@ var UP_COLLECT_EPISODE = {
 };
 
 function up_collectAndSaveEpisode() {
+    var result = up_collectAndSaveEpisodeData();
+    return up_result(result.ok, result.message, result.log);
+}
+
+/** Internal form used by export workflows without reparsing a JSON string. */
+function up_collectAndSaveEpisodeData() {
     var __log = [];
     try {
         var context = up_getEpisodeContext(__log);
         if (!context.ok) {
-            return up_result(false, context.message, __log);
+            return { ok: false, message: context.message, log: __log };
         }
 
         if (!app.projectManager || !app.projectManager.options) {
-            return up_result(false,
-                "Premiere Project Manager is unavailable in this host version.",
-                __log);
+            return { ok: false,
+                message: "Premiere Project Manager is unavailable in this host version.",
+                log: __log };
         }
         if (!app.project.sequences || app.project.sequences.numSequences < 1) {
-            return up_result(false,
-                "The project needs at least one sequence before it can be collected.",
-                __log);
+            return { ok: false,
+                message: "The project needs at least one sequence before it can be collected.",
+                log: __log };
         }
 
         var options = app.projectManager.options;
         if (options.CLIP_TRANSFER_COPY === undefined) {
-            return up_result(false,
-                "This Premiere version does not expose Project Manager copy mode.",
-                __log);
+            return { ok: false,
+                message: "This Premiere version does not expose Project Manager copy mode.",
+                log: __log };
         }
 
         var saveResult = app.project.save();
         if (saveResult !== 0) {
-            return up_result(false,
-                "Premiere could not save the active project before collection.",
-                __log);
+            return { ok: false,
+                message: "Premiere could not save the active project before collection.",
+                log: __log };
         }
         __log.push("Saved active project before collection.");
 
@@ -51,9 +57,9 @@ function up_collectAndSaveEpisode() {
             UP_COLLECT_EPISODE.folderPrefix + episodeName
         );
         if (!destination.create() && !destination.exists) {
-            return up_result(false,
-                "Could not create collection folder: " + destination.fsName,
-                __log);
+            return { ok: false,
+                message: "Could not create collection folder: " + destination.fsName,
+                log: __log };
         }
         __log.push("Collection destination: " + destination.fsName);
 
@@ -76,21 +82,21 @@ function up_collectAndSaveEpisode() {
             for (var i = 0; i < errors.length; i++) {
                 __log.push("WARNING: " + errors[i]);
             }
-            return up_result(false,
-                "Episode collection finished with Project Manager errors. Review the log.",
-                __log);
+            return { ok: false,
+                message: "Episode collection finished with Project Manager errors. Review the log.",
+                log: __log };
         }
 
         __log.push("Project Manager result: " + String(processResult));
         __log.push("The active project remains open; the collected project copy is in the destination above.");
-        return up_result(true,
-            "Collected episode copy created in " + destination.name + ".",
-            __log);
+        return { ok: true,
+            message: "Collected episode copy created in " + destination.name + ".",
+            log: __log };
     } catch (e) {
         var where = e.line ? (" (line " + e.line + ")") : "";
-        return up_result(false,
-            "Collect & Save Episode error: " + e.toString() + where,
-            __log);
+        return { ok: false,
+            message: "Collect & Save Episode error: " + e.toString() + where,
+            log: __log };
     }
 }
 

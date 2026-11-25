@@ -10,33 +10,75 @@
  * inserts each clip with cross-dissolve / constant-power transitions.
  */
 
-/** Return the safe, exact destination used by the Google Docs importer. */
-function up_getPodcastClipsContext() {
-    if (!app.project) {
-        return up_result(false, "No open Premiere project.", []);
-    }
-    if (!app.project.path) {
-        return up_result(false,
-            "Project has not been saved yet — cannot create PodcastClips.txt.",
-            []);
-    }
-    try {
-        var projectFile = new File(app.project.path);
-        var clipsPath = projectFile.parent.fsName + "/PodcastClips.txt";
-        var episodeNumber = typeof up_currentEpisodeNumber === "function" ?
-            up_currentEpisodeNumber() : "";
-        return '{"ok":true,"message":"PodcastClips.txt destination is ready.",' +
-            '"log":"","projectPath":"' + up_escapeJSON(projectFile.fsName) + '",' +
-            '"clipsPath":"' + up_escapeJSON(clipsPath) + '",' +
-            '"episodeNumber":"' + up_escapeJSON(episodeNumber) + '"}';
-    } catch (e) {
-        return up_result(false,
-            "Could not resolve PodcastClips.txt: " + e.toString(),
-            []);
+function up_markSequenceCount(sequences) {
+    if (!sequences) { return 0; }
+    if (typeof sequences.numSequences === "number") { return sequences.numSequences; }
+    if (typeof sequences.numItems === "number") { return sequences.numItems; }
+    if (typeof sequences.length === "number") { return sequences.length; }
+    return 0;
+}
+
+function up_markCollectBinsByName(item, targetName, found) {
+    if (!item) { return; }
+    if (item.name === targetName && item.children) { found.push(item); }
+    if (!item.children) { return; }
+    for (var i = 0; i < item.children.numItems; i++) {
+        up_markCollectBinsByName(item.children[i], targetName, found);
     }
 }
 
-function up_markClips() {
+function up_markSequenceForProjectItem(project, projectItem) {
+    if (!projectItem || !project || !project.sequences) { return null; }
+    var count = up_markSequenceCount(project.sequences);
+    for (var i = 0; i < count; i++) {
+        var sequence = project.sequences[i];
+        if (sequence && sequence.projectItem &&
+                sequence.projectItem.nodeId === projectItem.nodeId) {
+            return sequence;
+        }
+    }
+    return null;
+}
+
+function up_markCollectSequencesInBin(project, binItem, found) {
+    if (!binItem || !binItem.children) { return; }
+    for (var i = 0; i < binItem.children.numItems; i++) {
+        var child = binItem.children[i];
+        if (child && child.children) {
+            up_markCollectSequencesInBin(project, child, found);
+        } else {
+            var sequence = up_markSequenceForProjectItem(project, child);
+            if (sequence) { found.push(sequence); }
+        }
+    }
+}
+
+function up_markOutputCollisions(project, exportBin, outputNames) {
+    var existing = [];
+    up_markCollectSequencesInBin(project, exportBin, existing);
+    var collisions = [];
+    for (var i = 0; i < existing.length; i++) {
+        for (var n = 0; n < outputNames.length; n++) {
+            if (existing[i].name === outputNames[n]) {
+                collisions.push(existing[i].name);
+                break;
+            }
+        }
+    }
+    return collisions;
+}
+
+function up_markUniqueNames(names) {
+    var seen = {};
+    for (var i = 0; i < names.length; i++) {
+        var name = String(names[i] || "").replace(/^\s+|\s+$/g, "");
+        if (!name || seen[name]) { return false; }
+        seen[name] = true;
+    }
+    return true;
+}
+
+function up_markClips(overrideCount) {
     var __log = [];
     try {
         if (!app.project) {
@@ -63,7 +105,7 @@ function up_markClips() {
         __log.push('Using full-episode sequence: "' + fullEpisodeSeq.name + '".');
 
         // --- Read the PodcastClips.txt timestamp file ---
-        var _prompt = "Select podcast clips file (from Google Docs)";
+        var _prompt = "Select podcast clips timestamp file";
         var projectPath = app.project.path;
         var parentPath = "";
         var filePath = "";
@@ -96,8 +138,6 @@ function up_markClips() {
         // --- Parse titles + FROM/TO times, drop markers on the episode LowRes sequence ---
         var clipTitles = [];
         var clipList = [];
-        var inMarker = null;
-        var outMarker = null;
         var startTime = null;
         var clipTitle = null;
 
@@ -106,17 +146,13 @@ function up_markClips() {
         for (var p = 0; p < lines.length; p++) {
             var line = lines[p];
 
-            var titleMatch = line.match(/^\s*TITLE\s*=\s*(.+?)\s*$/i);
-            if (titleMatch) {
-                clipTitle = titleMatch[1];
+            if (line.indexOf("TITLE= ") !== -1) {
+                clipTitle = line.split("TITLE= ")[1];
                 clipTitles.push(clipTitle);
             } else if (line.indexOf("FROM=") !== -1) {
                 var fromTime = up_extractTime(line, "FROM");
                 if (fromTime) {
                     startTime = up_convertToAETime(fromTime);
-                    fullEpisodeSeq.setInPoint(startTime);
-                    inMarker = fullEpisodeSeq.markers.createMarker(startTime, clipTitle);
-                    inMarker.setTypeAsSegmentation();
                 }
             } else if (line.indexOf("TO=") !== -1) {
                 var toTime = up_extractTime(line, "TO");
@@ -134,11 +170,6 @@ function up_markClips() {
                         continue;
                     }
 
-                    inMarker.end = endTime;
-                    fullEpisodeSeq.setOutPoint(endTime);
-                    outMarker = fullEpisodeSeq.markers.createMarker(endTime, clipTitle);
-                    outMarker.setColorByIndex(1);
-
                     clipList.push(new UpClip(idx, clipTitle, startTime, endTime));
                     idx++;
                     startTime = null;
@@ -151,44 +182,109 @@ function up_markClips() {
         }
         __log.push("Parsed " + clipTitles.length + " title(s), " + clipList.length + " clip range(s).");
 
-        // --- Build one CLIP sequence per valid FROM/TO range ---
+        // --- Preserve the established optional Clip Count override ---
         var clipCount = clipList.length;
+        if (overrideCount !== undefined && overrideCount !== null &&
+                overrideCount !== "") {
+            var parsedCount = parseInt(overrideCount, 10);
+            if (!isNaN(parsedCount) && parsedCount > 0) {
+                clipCount = parsedCount;
+                __log.push("Clip count override from panel: " + clipCount);
+            }
+        }
         __log.push("Building " + clipCount + " CLIP sequence(s).");
+
+        if (clipCount < 3 || clipCount > 6) {
+            return up_result(false,
+                "Mark Clips requires 3–6 valid clip ranges; found " + clipCount + ".",
+                __log);
+        }
+        if (clipTitles.length < clipCount + 1) {
+            return up_result(false,
+                "Each clip range needs its own TITLE entry, plus one full-episode TITLE.",
+                __log);
+        }
+
+        if (!clipTitles[0]) {
+            return up_result(false,
+                "The timestamp file needs a full-episode TITLE before its clip ranges.", __log);
+        }
+
+        var outputNames = [clipTitles[0]];
+        for (var outputIndex = 1; outputIndex <= clipCount; outputIndex++) {
+            outputNames.push(clipTitles[outputIndex] || "CLIP " + outputIndex);
+        }
+        if (!up_markUniqueNames(outputNames)) {
+            return up_result(false,
+                "Output titles must be non-empty and unique. Fix duplicate TITLE entries " +
+                    "in PodcastClips.txt before running Mark Clips.", __log);
+        }
+
+        var initialSequenceCount = up_markSequenceCount(project.sequences);
+        var clipTemplates = [];
+        for (var templateIndex = 0; templateIndex < initialSequenceCount; templateIndex++) {
+            if (project.sequences[templateIndex] &&
+                    project.sequences[templateIndex].name === "CLIP") {
+                clipTemplates.push(project.sequences[templateIndex]);
+            }
+        }
+        if (clipTemplates.length !== 1) {
+            return up_result(false,
+                "Expected exactly one sequence named CLIP; found " +
+                    clipTemplates.length + ".", __log);
+        }
+        var clipTemplate = clipTemplates[0];
+
+        // Reuse one canonical ExportBin. Multiple same-name bins make final
+        // export selection ambiguous, so stop before creating any new output.
+        var exportBins = [];
+        up_markCollectBinsByName(project.rootItem, "ExportBin", exportBins);
+        if (exportBins.length > 1) {
+            return up_result(false,
+                "Found " + exportBins.length + " ExportBin bins from earlier runs. " +
+                    "Consolidate or rename the extras, then run Mark Clips again.", __log);
+        }
+        var expBin = exportBins.length === 1 ? exportBins[0] : null;
+        if (expBin) {
+            var collisions = up_markOutputCollisions(project, expBin, outputNames);
+            if (collisions.length > 0) {
+                return up_result(false,
+                    "Mark Clips already created output sequence(s) in ExportBin: " +
+                        collisions.join(", ") + ". Rename or remove that prior output " +
+                        "set before rebuilding it.", __log);
+            }
+            __log.push("Reusing existing ExportBin.");
+        } else {
+            expBin = project.rootItem.createBin("ExportBin");
+            if (!expBin) {
+                return up_result(false, "Could not create ExportBin.", __log);
+            }
+            __log.push("Created ExportBin.");
+        }
 
         // --- Clone the full episode + CLIP template sequences into ExportBin ---
         var clonedFullSequence = null;
-        var expBin = project.rootItem.createBin("ExportBin");
-        for (var s = 0; s < project.sequences.length; s++) {
-            var seq = project.sequences[s];
-
-            if (seq === fullEpisodeSeq ||
-                    (seq.sequenceID && fullEpisodeSeq.sequenceID &&
-                        seq.sequenceID === fullEpisodeSeq.sequenceID)) {
-                for (var a = 0; a < seq.audioTracks.numTracks; a++) {
-                    seq.audioTracks[a].setMute(1);
-                }
-                if (seq.clone()) {
-                    clonedFullSequence = app.project.activeSequence;
-                    clonedFullSequence.name = clipTitles[0];
-                    clonedFullSequence.projectItem.moveBin(expBin);
-                    seq.name = "FULL Clone Successful";
-                }
+        var clonedClipSequences = [];
+        if (fullEpisodeSeq.clone()) {
+            clonedFullSequence = app.project.activeSequence;
+            clonedFullSequence.name = clipTitles[0];
+            clonedFullSequence.projectItem.moveBin(expBin);
+            for (var a = 0; a < clonedFullSequence.audioTracks.numTracks; a++) {
+                clonedFullSequence.audioTracks[a].setMute(1);
             }
+        }
 
-            // Duplicate the "CLIP" template once per clip (count from .txt).
-            if (seq.name === "CLIP") {
-                for (var c = 1; c <= clipCount; c++) {
-                    if (seq.clone()) {
-                        var clonedClipSequence = app.project.activeSequence;
-                        var cloneName = clipTitles[c];
-                        if (cloneName === undefined || cloneName === null) {
-                            cloneName = "CLIP " + c;
-                        }
-                        clonedClipSequence.name = cloneName;
-                        clonedClipSequence.projectItem.moveBin(expBin);
-                    }
+        // Duplicate the one verified CLIP template once per parsed range.
+        for (var c = 1; c <= clipCount; c++) {
+            if (clipTemplate.clone()) {
+                var clonedClipSequence = app.project.activeSequence;
+                var cloneName = clipTitles[c];
+                if (cloneName === undefined || cloneName === null) {
+                    cloneName = "CLIP " + c;
                 }
-                seq.name = "CLIP Clone Successful";
+                clonedClipSequence.name = cloneName;
+                clonedClipSequence.projectItem.moveBin(expBin);
+                clonedClipSequences.push(clonedClipSequence);
             }
         }
 
@@ -196,6 +292,30 @@ function up_markClips() {
             return up_result(false,
                 'Could not clone the "' + fullEpisodeSeq.name + '" full episode sequence.',
                 __log);
+        }
+        if (clonedClipSequences.length !== clipCount) {
+            return up_result(false,
+                "Expected " + clipCount + " CLIP template clone(s), but Premiere created " +
+                    clonedClipSequences.length + ".", __log);
+        }
+
+        // Marker creation happens only after output preflight succeeds, so a
+        // rerun that detects existing outputs does not add duplicate markers.
+        for (var markerIndex = 0; markerIndex < clipList.length; markerIndex++) {
+            var markerClip = clipList[markerIndex];
+            fullEpisodeSeq.setInPoint(markerClip.startTime);
+            var rangeMarker = fullEpisodeSeq.markers.createMarker(
+                markerClip.startTime,
+                markerClip.title
+            );
+            rangeMarker.setTypeAsSegmentation();
+            rangeMarker.end = markerClip.endTime;
+            fullEpisodeSeq.setOutPoint(markerClip.endTime);
+            var endMarker = fullEpisodeSeq.markers.createMarker(
+                markerClip.endTime,
+                markerClip.title
+            );
+            endMarker.setColorByIndex(1);
         }
 
         // --- Insert each clip into its own sequence + add transitions ---
@@ -209,13 +329,17 @@ function up_markClips() {
             var endPoint = currClip.endTime;
 
             var target = null;
-            var source = null;
-            for (var q = 0; q < project.sequences.length; q++) {
-                var candidate = project.sequences[q];
-                if (candidate.name === targetSeqName) { target = candidate; }
-                if (candidate.name === clonedFullSequence.name) { source = candidate; }
+            for (var q = 0; q < clonedClipSequences.length; q++) {
+                if (clonedClipSequences[q].name === targetSeqName) {
+                    target = clonedClipSequences[q];
+                    break;
+                }
             }
-            if (!target || !source) { continue; }
+            var source = clonedFullSequence;
+            if (!target) {
+                __log.push("WARNING: no prepared CLIP sequence for " + targetSeqName + ".");
+                continue;
+            }
 
             project.activeSequence = target;
             var active = project.activeSequence;
@@ -257,19 +381,14 @@ function up_markClips() {
         }
 
         // --- Finalize the full podcast sequence for export ---
-        for (var f = 0; f < project.sequences.length; f++) {
-            var fseq = project.sequences[f];
-            if (fseq.name === clonedFullSequence.name) {
-                app.project.activeSequence = fseq;
-                fseq.setInPoint(0, 4);
-                fseq.setOutPoint(fseq.end, 4);
-                var numAudioTracks = fseq.audioTracks.numTracks;
-                if (numAudioTracks > 0) {
-                    fseq.audioTracks[numAudioTracks - 1].setMute(0);
-                }
-                __log.push(fseq.name + " is ready for export.");
-            }
+        app.project.activeSequence = clonedFullSequence;
+        clonedFullSequence.setInPoint(0, 4);
+        clonedFullSequence.setOutPoint(clonedFullSequence.end, 4);
+        var numAudioTracks = clonedFullSequence.audioTracks.numTracks;
+        if (numAudioTracks > 0) {
+            clonedFullSequence.audioTracks[numAudioTracks - 1].setMute(0);
         }
+        __log.push(clonedFullSequence.name + " is ready for export.");
 
         return up_result(true,
             "Marked clips and built " + clipList.length + " clip sequence(s) in ExportBin.",
@@ -279,6 +398,60 @@ function up_markClips() {
         var where = e.line ? (" (line " + e.line + ")") : "";
         return up_result(false, "Mark Clips error: " + e.toString() + where, __log);
     }
+}
+
+function up_detectClipCount() {
+    var __log = [];
+    try {
+        if (!app.project) {
+            return up_countResult(false, 0, "No open Premiere project.", __log);
+        }
+        var projectPath = app.project.path;
+        if (!projectPath) {
+            return up_countResult(false, 0,
+                "Project not saved yet — cannot locate PodcastClips.txt.", __log);
+        }
+        var projectFile = new File(projectPath);
+        var filePath = projectFile.parent.fsName + "/PodcastClips.txt";
+        __log.push("Looking for timestamp file: " + filePath);
+        var timestampFile = new File(filePath);
+        if (!timestampFile.exists || !timestampFile.open("r")) {
+            return up_countResult(false, 0,
+                "PodcastClips.txt not found next to project.", __log);
+        }
+        var content = timestampFile.read();
+        timestampFile.close();
+        if (!content) {
+            return up_countResult(false, 0, "PodcastClips.txt is empty.", __log);
+        }
+        var count = up_countClipRanges(content);
+        __log.push("Detected " + count + " clip(s) in PodcastClips.txt.");
+        return up_countResult(true, count, "Detected " + count + " clip(s).", __log);
+    } catch (e) {
+        var where = e.line ? (" (line " + e.line + ")") : "";
+        return up_countResult(false, 0, "Detect error: " + e.toString() + where, __log);
+    }
+}
+
+function up_countClipRanges(content) {
+    var lines = content.split("\n");
+    var count = 0;
+    var fromSeconds = null;
+    for (var i = 0; i < lines.length; i++) {
+        var line = lines[i];
+        var fromTime = line.indexOf("FROM=") !== -1 ?
+            up_extractTime(line, "FROM") : null;
+        var toTime = line.indexOf("TO=") !== -1 ?
+            up_extractTime(line, "TO") : null;
+        if (fromTime) {
+            fromSeconds = up_convertToAETime(fromTime);
+        } else if (toTime && fromSeconds !== null) {
+            var toSeconds = up_convertToAETime(toTime);
+            if (toSeconds > fromSeconds) { count++; }
+            fromSeconds = null;
+        }
+    }
+    return count;
 }
 
 // ---- Supporting types / helpers (unchanged logic) -------------------------

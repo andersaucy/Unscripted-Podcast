@@ -26,17 +26,34 @@
                             <span id="configureAudioState" class="action__state action__state--audio">Audio: checking…</span>
                         </span>
                     </span>
-                    <span class="action__desc">First set the V2 MOGRT’s Episode Number from PODCAST### and rename LowRes to ### LowRes_v1; then import 01_Assets/Footage and configure MXF/WAV audio.</span>
+                    <span class="action__desc">Set episode identity, import Footage, and configure MXF/WAV audio.</span>
                 </button>
 
                 <button id="btnCreateMulticams" class="action action--primary" type="button">
-                    <span class="action__label">Create Episode Multicams</span>
-                    <span class="action__desc">Build and verify INTRO-### and TALK-### from matching cameras, WAV recorders, and the sync MP3, then open both Timeline tabs.</span>
+                    <span class="action__title">
+                        <span class="action__label">Create Episode Multicams</span>
+                        <span class="action__states">
+                            <span id="multicamState" class="action__state action__state--multicam">Multicams: checking…</span>
+                            <span id="lumetriState" class="action__state action__state--video">Lumetri: checking…</span>
+                            <span id="cameraColorState" class="action__state action__state--video">Color: checking…</span>
+                        </span>
+                    </span>
+                    <span class="action__desc">Build available multicams and match MXF cameras to the Wide shot.</span>
                 </button>
+
+                <button id="btnAnalyzeCameraGroups" class="action" type="button">
+                    <span id="analyzeCameraGroupsLabel" class="action__label">Camera Match Selected Clips (Optional)</span>
+                    <span id="analyzeCameraGroupsDesc" class="action__desc">Optional: recolor selected clips or another sequence.</span>
+                </button>
+
+                <div id="colorProgress" class="color-progress" hidden>
+                    <div class="color-progress__track"><span id="colorProgressBar"></span></div>
+                    <span id="colorProgressText">Preparing…</span>
+                </div>
 
                 <button id="btnFinishTalk" class="action" type="button">
                     <span class="action__label">Finish TALK Layout</span>
-                    <span class="action__desc">Separately arrange WAV P1/P2 on A1-A3, sync MP3 on A4, and place Zencastr video/audio on V2/A5.</span>
+                    <span class="action__desc">Arrange TALK cameras, recorder audio, Zencastr, and overlay tracks.</span>
                 </button>
 
             </div>
@@ -44,19 +61,29 @@
             <div class="actions__group">
                 <div class="actions__heading">Editing &amp; Export</div>
 
-                <button id="btnMarkClips" class="action action--primary" type="button">
-                    <span class="action__label">Mark Clips</span>
-                    <span class="action__desc">Choose episode-ranked Google Docs from the last seven days or use local PodcastClips.txt, then build markers and clip sequences.</span>
+                <button id="btnAutoCut" class="action" type="button">
+                    <span class="action__label">Auto Cut Cameras</span>
+                    <span class="action__desc">Switch shots from who is talking. Builds on a new top track.</span>
                 </button>
 
-                <button id="btnCollectEpisode" class="action" type="button">
-                    <span class="action__label">Collect &amp; Save Episode</span>
-                    <span class="action__desc">Save this project, then create a self-contained episode copy beside 01_Assets and 00_Projects with all project media and sequences.</span>
+                <button id="btnExportDraftMP4" class="action" type="button">
+                    <span class="action__label">Export Draft MP4</span>
+                    <span class="action__desc">Queue the active timeline in AME with the Draft Export preset.</span>
+                </button>
+
+                <button id="btnExportOMF" class="action" type="button">
+                    <span class="action__label">Export OMF Audio</span>
+                    <span class="action__desc">Export audio to the episode's 02_Exports/Podcast###_Audio folder.</span>
+                </button>
+
+                <button id="btnMarkClips" class="action" type="button">
+                    <span class="action__label">Mark Clips</span>
+                    <span class="action__desc">Build clips from PodcastClips.txt.</span>
                 </button>
 
                 <button id="btnRender" class="action" type="button">
                     <span class="action__label">Render / Queue in AME</span>
-                    <span class="action__desc">Send every sequence in ExportBin to Adobe Media Encoder.</span>
+                    <span class="action__desc">Queue every sequence in ExportBin.</span>
                 </button>
             </div>
         </main>
@@ -73,41 +100,26 @@
         </section>
     </div>
 
-    <div id="googleDocsDialog" class="dialog" role="dialog" aria-modal="true" aria-labelledby="googleDocsTitle" hidden>
-        <div class="dialog__backdrop" data-dialog-close="true"></div>
-        <section class="dialog__panel">
-            <header class="dialog__header">
-                <div>
-                    <h2 id="googleDocsTitle" class="dialog__title">Mark Clips · Choose Notes</h2>
-                    <p class="dialog__subtitle">Google Docs viewed in the last seven days; the active project episode is ranked first. Text loads only after selection.</p>
-                </div>
-                <button id="btnCloseGoogleDocs" class="dialog__close" type="button" aria-label="Close">×</button>
-            </header>
-
-            <div class="dialog__content">
-                <div class="dialog__column">
-                    <div class="dialog__section-title">Recent documents · 7 days</div>
-                    <div id="googleDocsList" class="document-list" aria-live="polite"></div>
-                </div>
-                <div class="dialog__column dialog__column--preview">
-                    <div class="dialog__section-title">Text preview</div>
-                    <div id="googleDocsValidation" class="validation">Select a document to preview it.</div>
-                    <pre id="googleDocsPreview" class="document-preview"></pre>
-                </div>
+    <div id="colorPreview" class="modal" role="dialog" aria-modal="true"
+            aria-labelledby="colorPreviewTitle" hidden>
+        <div class="modal__panel">
+            <h2 id="colorPreviewTitle">Proposed Camera Corrections</h2>
+            <p class="modal__intro">Review the camera/profile detection and correction values before applying.</p>
+            <div id="colorPreviewGroups" class="color-preview"></div>
+            <p id="colorNormalizationWarning" class="color-preview__warning" hidden></p>
+            <div class="modal__actions">
+                <button id="btnCancelColor" class="modal__button" type="button">Cancel</button>
+                <button id="btnApplyColor" class="modal__button modal__button--primary" type="button">Apply to Groups</button>
             </div>
-
-            <footer class="dialog__footer">
-                <button id="btnRefreshGoogleDocs" class="dialog__button" type="button">Refresh</button>
-                <button id="btnUseLocalClips" class="dialog__button" type="button">Use Local TXT</button>
-                <span class="dialog__spacer"></span>
-                <button id="btnCancelGoogleDocs" class="dialog__button" type="button">Cancel</button>
-                <button id="btnSaveGoogleDoc" class="dialog__button dialog__button--primary" type="button" disabled>Save &amp; Mark Clips</button>
-            </footer>
-        </section>
+        </div>
     </div>
 
     <script src="js/CSInterface.js"></script>
-    <script src="js/googleDocs.js"></script>
+    <script src="js/auto-color/premiereInterface.js"></script>
+    <script src="js/auto-color/apiClient.js"></script>
+    <script src="js/auto-color/lumetriApplier.js"></script>
+    <script src="js/auto-color/cameraMatcher.js"></script>
+    <script src="js/auto-color/intelligentColor.js"></script>
     <script src="js/main.js"></script>
 </body>
 </html>

@@ -1,0 +1,26 @@
+{
+  "_comment": "Auto Cut rules. Delete a key to fall back to the built-in default (see scripts/autocut/rules.js).",
+
+  "_shotIds": "wide = CAM1 all hosts | guest = Zencastr solo | combo = nested hosts+guest | hostCam = the talking host's own camera",
+  "hostRotation": ["combo", "wide", "hostCam"],
+  "guestRotation": ["guest", "combo"],
+  "crosstalkRotation": ["wide", "combo"],
+
+  "_pacing": "While one person keeps talking the shot is held rotateSeconds, drifting up to rotateVarianceSeconds either way so the cutting never falls into a beat. Set rotateVarianceSeconds to 0 for a metronomic cut.",
+  "rotateSeconds": 12,
+  "rotateVarianceSeconds": 4,
+  "minShotSeconds": 2.5,
+  "preRollSeconds": 0.15,
+  "minTurnSeconds": 1.2,
+
+  "_detection": "Raise bleedMarginDb if host cameras flicker between hosts; lower it if the cut stays on the combo shot too much.",
+  "bleedMarginDb": 6,
+  "openOverFloorDb": 12,
+  "openUnderPeakDb": 20,
+  "minSpeechSeconds": 0.25,
+  "mergeGapSeconds": 0.35,
+
+  "_wiring": "Source channels of the recorder WAV feeding A1/A2/A3, and the camera number belonging to each of those hosts.",
+  "wavHostChannels": [5, 6, 7],
+  "hostCameraOrder": [2, 3, 4]
+}

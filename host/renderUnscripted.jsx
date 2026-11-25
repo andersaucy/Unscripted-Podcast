@@ -108,6 +108,7 @@ function up_renderUnscripted() {
         if (!app.project) {
             return up_result(false, "No open Premiere project.", __log);
         }
+
         if (!ensureFolder(OUTPUT_FOLDER)) {
             return up_result(false, "Could not create or access output folder:\n" + OUTPUT_FOLDER, __log);
         }
@@ -147,7 +148,8 @@ function up_renderUnscripted() {
         }
 
         return up_result(true,
-            "Queued " + queuedCount + " export job(s) from bin '" + BIN_NAME + "'.",
+            "Queued " + queuedCount +
+                " export job(s) from bin '" + BIN_NAME + "'.",
             __log);
 
     } catch (e) {

@@ -2,10 +2,11 @@
 
 ## Overview
 
-Unscripted-Podcast is an Adobe CEP panel with two cooperating layers:
+Unscripted-Podcast is an Adobe CEP panel with three cooperating layers:
 
 1. A browser-based panel UI.
 2. ExtendScript modules running inside Premiere Pro.
+3. An optional localhost Python color-analysis service.
 This division keeps project mutations in the host application and the interface
 focused on task orchestration and feedback.
 
@@ -23,29 +24,6 @@ Responsibilities:
 - Call host functions through `CSInterface.evalScript`.
 - Parse structured host results.
 - Present a timestamped diagnostic log.
-- Use the optional Node-enabled `googleDocs.js` boundary for HTTPS requests and
-  local UTF-8 file writes; credentials never cross into ExtendScript.
-
-### Optional Google Docs bridge
-
-```mermaid
-flowchart LR
-    CEP["Mark Clips source chooser"] --> Config["Gitignored local config"]
-    CEP --> Apps["Apps Script POST endpoint"]
-    Apps --> Guard["Bearer token + 7-day recency gate"]
-    Guard --> Doc["Selected Google Doc"]
-    Doc --> Preview["Plain-text preview + range validation"]
-    Preview --> Backup["Backup existing PodcastClips.txt"]
-    Backup --> TXT["Write PodcastClips.txt"]
-    TXT --> Mark["Existing Mark Clips task"]
-```
-
-The Google-side source and example configuration are safe to publish. The real
-endpoint/token pair is loaded only from `config/google-docs.json`, which is
-ignored and rejected by repository validation if accidentally tracked. The
-Apps Script returns only Docs viewed in the previous seven days, ranks an exact
-three-digit episode match first, rechecks the selected file's recency before
-returning text, caps list/content sizes, and never logs request bodies or text.
 
 ### ExtendScript host
 
@@ -57,6 +35,8 @@ and includes the task modules loaded into Premiere's ExtendScript runtime.
 | `episodeIdentity.jsx` | Derive `PODCAST###`, set the numeric `Episode Number` control on the single V2 AE MOGRT in `_CLIP INTRO`, migrate `LowRes` to `### LowRes_v1`, and provide shared sequence lookup helpers. |
 | `episodeSetup.jsx` | Infer the episode media folder, mirror disk hierarchy as bins, skip duplicates, import footage, select matching Project-panel items, and apply recorder-specific source audio mappings. |
 | `multicamSetup.jsx` | Discover and validate INTRO/TALK source groups, derive the podcast number and flexible TALK stem, order CAM1 first, select sources, verify native multicam creation, and align a Zencastr MOV from its synchronized MP3 proxy. |
+| `colorSetup.jsx` | Apply Lumetri to the standard episode multicam sequences and report coverage. |
+| `intelligentColor.jsx` | Group selected/active-sequence video clips, retain a short-lived application session, and write approved Basic Correction values. |
 | `applyAudioChannelPreset.applescript` | On macOS, select an exact named preset in Premiere's native Modify Clip dialog and confirm it without coordinate-based clicks. |
 | `createEpisodeMulticam.applescript` | On macOS, configure and submit Premiere's native Create Multi-Camera Source Sequence dialog using semantic controls. |
 | `collectEpisode.jsx` | Save the active project and use Premiere Project Manager to create a non-destructive, self-contained episode copy. |
@@ -76,14 +56,56 @@ Host entry points use the `up_` prefix and return a consistent payload:
 ExtendScript lacks a native JSON serializer in the targeted runtime, so
 `host/index.jsx` constructs and escapes these responses explicitly.
 
+### Python color service
+
+The independent `python/server.py` process listens only on
+`127.0.0.1:8765`. The CEP client calls `POST /v1/analyze` with a local media
+path and representative timestamp. The service extracts a frame, measures
+luminance distribution, clipping, dynamic range, channel balance, and
+saturation, then returns a versioned recommendation object.
+
+The stable boundary is the `recommendations` object—not the OpenCV
+implementation. A future AI analyzer can implement the same endpoint and return
+the same nine numeric fields without any Premiere-side change.
+
+```mermaid
+flowchart LR
+    Clips["Selected clips or active sequence"] --> Group["CEP/ExtendScript camera grouping"]
+    Group --> Frame["Representative path + timestamp"]
+    Frame --> API["POST /v1/analyze"]
+    API --> CV["OpenCV measurements"]
+    CV --> Preview["Preview recommendations"]
+    Preview -->|Apply| Lumetri["Lumetri Basic Correction per group"]
+    Preview -->|Cancel| Stop["No project mutation"]
+```
+
+Example response contract:
+
+```json
+{
+  "schema_version": "1.0",
+  "analyzer": "opencv-deterministic-v1",
+  "recommendations": {
+    "exposure": 0.35,
+    "contrast": 8,
+    "highlights": -28,
+    "shadows": 18,
+    "whites": -6,
+    "blacks": -4,
+    "temperature": 3,
+    "tint": -1,
+    "saturation": 104
+  },
+  "confidence": 0.91,
+  "warnings": []
+}
+```
+
 ## Timestamp workflow
 
 ```mermaid
 flowchart TD
-    Google["Selected Google Doc"] --> Preview["Preview and validate"]
-    Preview --> File["Back up and write PodcastClips.txt"]
-    Local["Existing local TXT"] --> File
-    File --> Parse["Parse TITLE / FROM / TO"]
+    File["Local PodcastClips.txt"] --> Parse["Parse TITLE / FROM / TO"]
     Parse --> Validate{"Valid positive ranges?"}
     Validate -- No --> Warn["Log and skip invalid range"]
     Validate -- Yes --> Mark["Mark episode ### LowRes_v1 sequence"]
@@ -161,7 +183,12 @@ Identity failures stop before the longer import; a successful no-op import
 - CEP and ExtendScript are legacy Adobe technologies, but they expose host
   capabilities that were required when this tool was built.
 - QE DOM is used only for transitions. QE is undocumented, so calls are isolated
-  in the clip-building task.
+  in the clip-building and Lumetri-effect insertion tasks.
+- Lumetri parameter lookup currently uses English display names because CEP does
+  not expose stable public match names for every Basic Correction control.
+- The localhost service receives filesystem paths to media chosen inside the
+  active Premiere project. It does not listen on external network interfaces or
+  upload frames.
 - Adobe Media Encoder preset paths and output destinations are configuration,
   not secrets, and use portable defaults in source control.
 - Source audio-channel interpretation first uses Premiere's legacy
@@ -181,8 +208,6 @@ Tasks validate their prerequisites before modifying the project:
 - Parseable timestamp file.
 - Valid timestamp ranges.
 - Existing export bin and Media Encoder presets.
-- Valid Google Apps Script URL, private token, seven-day recent document,
-  response size, and timestamp preview before downloaded text is written.
 
 The panel disables conflicting actions while a task runs and surfaces detailed
 diagnostics without relying on modal alerts.
@@ -195,8 +220,6 @@ Repository automation performs fast static validation:
 - ExtendScript module syntax where compatible with Node's parser.
 - Manifest XML well-formedness.
 - Required entry-point presence.
-- Google Docs text parsing, endpoint allowlisting, backup behavior, and a guard
-  against tracking the private configuration.
 
 Integration validation remains manual because Premiere's DOM, QE calls, media
 decoding, and Media Encoder queueing require an installed Adobe host and sample

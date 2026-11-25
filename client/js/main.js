@@ -11,26 +11,22 @@
         configureAudioState: document.getElementById("configureAudioState"),
         episodeIdentityState: document.getElementById("episodeIdentityState"),
         createMulticams: document.getElementById("btnCreateMulticams"),
+        multicamState: document.getElementById("multicamState"),
+        lumetriState: document.getElementById("lumetriState"),
+        cameraColorState: document.getElementById("cameraColorState"),
+        analyzeCameraGroups: document.getElementById("btnAnalyzeCameraGroups"),
+        analyzeCameraGroupsLabel: document.getElementById("analyzeCameraGroupsLabel"),
+        analyzeCameraGroupsDesc: document.getElementById("analyzeCameraGroupsDesc"),
         finishTalk: document.getElementById("btnFinishTalk"),
-        collectEpisode: document.getElementById("btnCollectEpisode"),
+        autoCut: document.getElementById("btnAutoCut"),
+        exportDraftMP4: document.getElementById("btnExportDraftMP4"),
+        exportOMF: document.getElementById("btnExportOMF"),
         render: document.getElementById("btnRender"),
         clearLog: document.getElementById("btnClearLog"),
         toggleLog: document.getElementById("btnToggleLog"),
         statusText: document.getElementById("statusText"),
-        log: document.getElementById("log"),
-        googleDocsDialog: document.getElementById("googleDocsDialog"),
-        googleDocsList: document.getElementById("googleDocsList"),
-        googleDocsValidation: document.getElementById("googleDocsValidation"),
-        googleDocsPreview: document.getElementById("googleDocsPreview"),
-        closeGoogleDocs: document.getElementById("btnCloseGoogleDocs"),
-        cancelGoogleDocs: document.getElementById("btnCancelGoogleDocs"),
-        refreshGoogleDocs: document.getElementById("btnRefreshGoogleDocs"),
-        useLocalClips: document.getElementById("btnUseLocalClips"),
-        saveGoogleDoc: document.getElementById("btnSaveGoogleDoc")
+        log: document.getElementById("log")
     };
-    var selectedGoogleDoc = null;
-    var googleDocsListRequest = 0;
-    var googleDocPreviewRequest = 0;
 
     function timestamp() {
         var d = new Date();
@@ -61,8 +57,11 @@
     function setBusy(isBusy) {
         els.importFootage.disabled = isBusy;
         els.createMulticams.disabled = isBusy;
+        els.analyzeCameraGroups.disabled = isBusy;
         els.finishTalk.disabled = isBusy;
-        els.collectEpisode.disabled = isBusy;
+        els.autoCut.disabled = isBusy;
+        els.exportDraftMP4.disabled = isBusy;
+        els.exportOMF.disabled = isBusy;
         els.markClips.disabled = isBusy;
         els.render.disabled = isBusy;
     }
@@ -112,188 +111,6 @@
         });
     }
 
-    function setGoogleDocsValidation(text, state) {
-        els.googleDocsValidation.textContent = text;
-        els.googleDocsValidation.className = "validation" + (state ? " is-" + state : "");
-    }
-
-    function closeGoogleDocsDialog() {
-        googleDocsListRequest++;
-        googleDocPreviewRequest++;
-        els.googleDocsDialog.hidden = true;
-        selectedGoogleDoc = null;
-        els.saveGoogleDoc.disabled = true;
-        els.googleDocsList.textContent = "";
-        els.googleDocsPreview.textContent = "";
-        setGoogleDocsValidation("Select a document to preview it.", "");
-    }
-
-    function formatDocumentDate(value) {
-        if (!value) { return "Modified date unavailable"; }
-        var date = new Date(value);
-        if (isNaN(date.getTime())) { return "Viewed " + value; }
-        return "Viewed " + date.toLocaleString();
-    }
-
-    function renderGoogleDocsList(documents) {
-        while (els.googleDocsList.firstChild) {
-            els.googleDocsList.removeChild(els.googleDocsList.firstChild);
-        }
-        if (!documents.length) {
-            var empty = document.createElement("div");
-            empty.className = "document-list__status";
-            empty.textContent = "No Google Docs viewed within the last seven days were found.";
-            els.googleDocsList.appendChild(empty);
-            return;
-        }
-
-        for (var i = 0; i < documents.length; i++) {
-            (function (doc) {
-                var button = document.createElement("button");
-                button.type = "button";
-                button.className = "document-item";
-                var name = document.createElement("span");
-                name.className = "document-item__name";
-                name.textContent = doc.name || "Untitled Google Doc";
-                var date = document.createElement("span");
-                date.className = "document-item__date";
-                date.textContent = formatDocumentDate(doc.viewedAt || doc.modifiedAt);
-                button.appendChild(name);
-                button.appendChild(date);
-                button.addEventListener("click", function () {
-                    var current = els.googleDocsList.querySelectorAll(".document-item");
-                    for (var c = 0; c < current.length; c++) {
-                        current[c].classList.remove("is-selected");
-                    }
-                    button.classList.add("is-selected");
-                    loadGoogleDocPreview(doc);
-                });
-                els.googleDocsList.appendChild(button);
-            }(documents[i]));
-        }
-    }
-
-    function loadGoogleDocPreview(doc) {
-        var requestId = ++googleDocPreviewRequest;
-        selectedGoogleDoc = null;
-        els.saveGoogleDoc.disabled = true;
-        els.googleDocsPreview.textContent = "";
-        setGoogleDocsValidation("Loading “" + (doc.name || "Google Doc") + "”\u2026", "warn");
-        var extensionPath = cs.getSystemPath(SystemPath.EXTENSION);
-        window.UPGoogleDocs.getDocument(extensionPath, doc.id, function (error, loaded) {
-            if (requestId !== googleDocPreviewRequest || els.googleDocsDialog.hidden) {
-                return;
-            }
-            if (error) {
-                setGoogleDocsValidation(error.message, "err");
-                return;
-            }
-            selectedGoogleDoc = loaded;
-            els.googleDocsPreview.textContent = loaded.text;
-            var validation = loaded.validation;
-            var summary = validation.message;
-            if (validation.warnings.length) {
-                summary += " " + validation.warnings.length + " warning(s): " +
-                    validation.warnings.slice(0, 3).join(" ");
-            }
-            setGoogleDocsValidation(
-                summary,
-                validation.ok ? (validation.warnings.length ? "warn" : "ok") : "err"
-            );
-            els.saveGoogleDoc.disabled = !validation.ok;
-        });
-    }
-
-    function refreshGoogleDocsList() {
-        if (!window.UPGoogleDocs) {
-            setGoogleDocsValidation("Google Docs integration did not load.", "err");
-            return;
-        }
-        var requestId = ++googleDocsListRequest;
-        googleDocPreviewRequest++;
-        selectedGoogleDoc = null;
-        els.saveGoogleDoc.disabled = true;
-        els.googleDocsPreview.textContent = "";
-        setGoogleDocsValidation("Select a document to preview it.", "");
-        els.googleDocsList.textContent = "Loading recent Google Docs\u2026";
-        els.googleDocsList.className = "document-list document-list__status";
-        var extensionPath = cs.getSystemPath(SystemPath.EXTENSION);
-        evalHost("up_getPodcastClipsContext()", function (context) {
-            if (requestId !== googleDocsListRequest || els.googleDocsDialog.hidden) {
-                return;
-            }
-            if (!context.ok || !context.episodeNumber) {
-                els.googleDocsList.className = "document-list";
-                els.googleDocsList.textContent = context.message ||
-                    "The active project filename does not contain PODCAST###.";
-                setGoogleDocsValidation(
-                    "Save a PODCAST### project before choosing clip notes.",
-                    "err"
-                );
-                return;
-            }
-            window.UPGoogleDocs.listDocuments(
-                extensionPath,
-                context.episodeNumber,
-                function (error, documents) {
-                    if (requestId !== googleDocsListRequest || els.googleDocsDialog.hidden) {
-                        return;
-                    }
-                    els.googleDocsList.className = "document-list";
-                    if (error) {
-                        els.googleDocsList.textContent = error.message;
-                        setGoogleDocsValidation(
-                            "Configure the private bridge using config/google-docs.example.json.",
-                            "err"
-                        );
-                        return;
-                    }
-                    renderGoogleDocsList(documents);
-                }
-            );
-        });
-    }
-
-    function openGoogleDocsDialog() {
-        els.googleDocsDialog.hidden = false;
-        refreshGoogleDocsList();
-    }
-
-    function saveSelectedGoogleDocAndMark() {
-        if (!selectedGoogleDoc || !selectedGoogleDoc.validation.ok) { return; }
-        els.saveGoogleDoc.disabled = true;
-        setGoogleDocsValidation("Saving PodcastClips.txt beside the active project\u2026", "warn");
-        evalHost("up_getPodcastClipsContext()", function (context) {
-            if (!context.ok) {
-                setGoogleDocsValidation(context.message, "err");
-                els.saveGoogleDoc.disabled = false;
-                return;
-            }
-            var saved;
-            try {
-                saved = window.UPGoogleDocs.savePodcastClips(
-                    context.clipsPath,
-                    selectedGoogleDoc.text
-                );
-            } catch (error) {
-                setGoogleDocsValidation(error.message, "err");
-                els.saveGoogleDoc.disabled = false;
-                return;
-            }
-            appendLog("\u2714 Saved " + selectedGoogleDoc.name + " as PodcastClips.txt.");
-            if (saved.backupPath) {
-                appendLog("   Previous file backed up as PodcastClips.backup.txt.");
-            }
-            closeGoogleDocsDialog();
-            runTask("Marking clips from Google Docs", "up_markClips()");
-        });
-    }
-
-    function markClipsFromLocalText() {
-        closeGoogleDocsDialog();
-        runTask("Marking clips from local TXT", "up_markClips()");
-    }
-
     function setSetupIndicator(element, text, state, title) {
         element.textContent = text;
         element.className = element.className.replace(/\s+is-(?:complete|pending)/g, "") +
@@ -301,9 +118,24 @@
         element.title = title || text;
     }
 
+    function setCameraColorAction(isCurrent) {
+        if (!els.analyzeCameraGroupsLabel || !els.analyzeCameraGroupsDesc) { return; }
+        if (isCurrent) {
+            els.analyzeCameraGroupsLabel.textContent = "Reanalyze Camera Color (Optional)";
+            els.analyzeCameraGroupsDesc.textContent =
+                "Already applied. Rerun only for changed or selected footage.";
+        } else {
+            els.analyzeCameraGroupsLabel.textContent = "Camera Match Selected Clips (Optional)";
+            els.analyzeCameraGroupsDesc.textContent =
+                "Optional: recolor selected clips or another sequence.";
+        }
+    }
+
     function refreshEpisodeSetupStatus() {
         evalHost("up_getEpisodeSetupStatus()", function (status) {
             if (!status.ok) {
+                els.analyzeCameraGroups.classList.remove("is-complete");
+                setCameraColorAction(false);
                 setSetupIndicator(
                     els.importFootageState,
                     "Not ready",
@@ -319,6 +151,18 @@
                 setSetupIndicator(
                     els.episodeIdentityState,
                     "Episode pending",
+                    "pending",
+                    status.message
+                );
+                setSetupIndicator(
+                    els.multicamState,
+                    "Multicams pending",
+                    "pending",
+                    status.message
+                );
+                setSetupIndicator(
+                    els.cameraColorState,
+                    "Color pending",
                     "pending",
                     status.message
                 );
@@ -387,6 +231,69 @@
                     identityParts.length ?
                         "Still needed: " + identityParts.join(" and ") + "." :
                         "Episode number was not found in the project filename."
+                );
+            }
+
+            if (status.multicamsCreated) {
+                setSetupIndicator(
+                    els.multicamState,
+                    "Multicams \u2713 2/2",
+                    "complete",
+                    "INTRO-" + status.identityEpisodeNumber + " and TALK-" +
+                        status.identityEpisodeNumber + " exist in this project."
+                );
+            } else {
+                var missingMulticams = [];
+                if (!status.introMulticamCreated) { missingMulticams.push("INTRO"); }
+                if (!status.talkMulticamCreated) { missingMulticams.push("TALK"); }
+                setSetupIndicator(
+                    els.multicamState,
+                    "Multicams " + Number(status.multicamCount || 0) + "/2",
+                    "pending",
+                    missingMulticams.length ?
+                        "Still needed: " + missingMulticams.join(" and ") + "." :
+                        "Episode number was not found in the project filename."
+                );
+            }
+
+            if (status.lumetriConfigured) {
+                setSetupIndicator(
+                    els.lumetriState,
+                    "Lumetri \u2713 " + status.lumetriConfiguredCount + "/" +
+                        status.lumetriTargetCount,
+                    "complete",
+                    "Lumetri Color is present on every INTRO/TALK video clip."
+                );
+            } else {
+                setSetupIndicator(
+                    els.lumetriState,
+                    "Lumetri " + Number(status.lumetriConfiguredCount || 0) + "/" +
+                        Number(status.lumetriTargetCount || 0),
+                    "pending",
+                    status.multicamsCreated ?
+                        "Create Episode Multicams will apply missing Lumetri effects." :
+                        "Lumetri coverage is checked after both multicams exist."
+                );
+            }
+
+            if (status.colorAnalysisConfigured) {
+                els.analyzeCameraGroups.classList.add("is-complete");
+                setCameraColorAction(true);
+                setSetupIndicator(
+                    els.cameraColorState,
+                    "Color \u2713 " + status.colorAnalyzedClipCount + "/" +
+                        status.colorAnalysisTargetClipCount,
+                    "complete",
+                    "Smart Camera Color analysis is current for both multicams."
+                );
+            } else {
+                els.analyzeCameraGroups.classList.remove("is-complete");
+                setCameraColorAction(false);
+                setSetupIndicator(
+                    els.cameraColorState,
+                    "Color " + Number(status.colorAnalyzedSequenceCount || 0) + "/2",
+                    "pending",
+                    "Create Episode Multicams applies camera matching automatically."
                 );
             }
         });
@@ -465,6 +372,56 @@
         return helper;
     }
 
+    function launchFirstDraftOMFHelper(prepared) {
+        if (!window.cep || !window.cep.process ||
+                typeof window.cep.process.createProcess !== "function") {
+            return { ok: false, message: "CEP process automation is unavailable." };
+        }
+        var extensionPath = cs.getSystemPath(SystemPath.EXTENSION);
+        var scriptPath = extensionPath + "/client/scripts/exportFirstDraftOMF.applescript";
+        var launched = window.cep.process.createProcess(
+            "/usr/bin/osascript",
+            scriptPath,
+            prepared.omfTitle,
+            prepared.omfFolder,
+            prepared.omfFileName,
+            prepared.omfPath
+        );
+        if (!launched || launched.err !== 0 || !launched.data) {
+            return { ok: false, message: "Could not start Premiere's native OMF export." };
+        }
+        var helper = { ok: true, pid: launched.data, stderr: "" };
+        try {
+            window.cep.process.stderr(helper.pid, function (chunk) {
+                if (typeof chunk === "string") {
+                    helper.stderr += chunk;
+                } else if (chunk && chunk.data) {
+                    helper.stderr += chunk.data;
+                }
+            });
+        } catch (e) {}
+        return helper;
+    }
+
+    function launchAMEApplication() {
+        if (!window.cep || !window.cep.process ||
+                typeof window.cep.process.createProcess !== "function") {
+            return { ok: false, message: "CEP process automation is unavailable." };
+        }
+        var launched = window.cep.process.createProcess(
+            "/usr/bin/open",
+            "-b",
+            "com.adobe.ame.application.26"
+        );
+        if (!launched || launched.err !== 0) {
+            return {
+                ok: false,
+                message: "macOS could not launch Adobe Media Encoder."
+            };
+        }
+        return { ok: true };
+    }
+
     function launchTalkTrackHelper(layout) {
         if (!window.cep || !window.cep.process ||
                 typeof window.cep.process.createProcess !== "function") {
@@ -504,6 +461,170 @@
         }
     }
 
+    function helperErrorDetail(stderr, fallback) {
+        var detail = String(stderr || "").replace(/\s+/g, " ").trim();
+        if (!detail || /\.applescript:\s*$/.test(detail)) {
+            return fallback;
+        }
+        return detail;
+    }
+
+    function waitForFirstDraftOMFHelper(helper, callback, attempt) {
+        var currentAttempt = attempt || 0;
+        if (!helperIsRunning(helper.pid)) {
+            window.setTimeout(function () {
+                if (helper.stderr) {
+                    callback({
+                        ok: false,
+                        message: "Native OMF export failed: " +
+                            helperErrorDetail(helper.stderr,
+                                "Premiere did not complete the native OMF export."),
+                        log: ""
+                    });
+                } else {
+                    callback({ ok: true, message: "Native OMF export complete.", log: "" });
+                }
+            // CEP occasionally delivers osascript's final stderr chunk after
+            // the process has already disappeared. Give it a full second so
+            // native-dialog failures retain their actionable AppleScript text.
+            }, 1000);
+            return;
+        }
+        // Copy Complete Audio Files can take substantially longer for long,
+        // 16-channel poly-WAV sources. The AppleScript helper verifies both
+        // the finished OMF and Premiere's progress window before it exits.
+        if (currentAttempt === 3000 || currentAttempt === 6000 ||
+                currentAttempt === 12000 || currentAttempt === 18000 ||
+                currentAttempt === 24000) {
+            appendLog("   Premiere is still exporting the native OMF…");
+        }
+        if (currentAttempt >= 27000) {
+            terminateProcess(helper.pid);
+            callback({
+                ok: false,
+                message: "Timed out after 45 minutes while Premiere exported " +
+                    "the native OMF.",
+                log: ""
+            });
+            return;
+        }
+        window.setTimeout(function () {
+            waitForFirstDraftOMFHelper(helper, callback, currentAttempt + 1);
+        }, 100);
+    }
+
+    function runFirstDraftOMFWorkflow() {
+        setBusy(true);
+        setStatus("Preparing OMF audio export…", "busy");
+        appendLog("▶ Exporting OMF audio");
+        evalHost("up_prepareFirstDraftOMFExport()", function (prepared) {
+            appendLogMulti(prepared.log);
+            if (!prepared.ok) {
+                setStatus(prepared.message, "err");
+                appendLog("✖ " + prepared.message);
+                setBusy(false);
+                return;
+            }
+            if (!isMacOS()) {
+                var unsupported = "Native OMF automation currently requires macOS.";
+                setStatus(unsupported, "err");
+                appendLog("✖ " + unsupported);
+                setBusy(false);
+                return;
+            }
+
+            setStatus("Exporting native OMF…", "busy");
+            var helper = launchFirstDraftOMFHelper(prepared);
+            if (!helper.ok) {
+                setStatus(helper.message, "err");
+                appendLog("✖ " + helper.message);
+                setBusy(false);
+                return;
+            }
+            waitForFirstDraftOMFHelper(helper, function (omfResult) {
+                if (!omfResult.ok) {
+                    setStatus(omfResult.message, "err");
+                    appendLog("✖ " + omfResult.message);
+                    setBusy(false);
+                    return;
+                }
+                appendLog("✔ " + omfResult.message);
+                setStatus("Verifying OMF audio…", "busy");
+                evalHost("up_finalizeFirstDraftOMFExport()", function (finalized) {
+                    appendLogMulti(finalized.log);
+                    if (!finalized.ok) {
+                        setStatus(finalized.message, "err");
+                        appendLog("✖ " + finalized.message);
+                        setBusy(false);
+                        return;
+                    }
+                    setStatus(finalized.message, "ok");
+                    appendLog("✔ " + finalized.message);
+                    setBusy(false);
+                });
+            });
+        });
+    }
+
+    function runFirstDraftMP4Workflow() {
+        setBusy(true);
+        setStatus("Preparing draft MP4…", "busy");
+        appendLog("▶ Queueing draft MP4");
+        evalHost("up_prepareFirstDraftMP4Export()", function (prepared) {
+            appendLogMulti(prepared.log);
+            if (!prepared.ok) {
+                setStatus(prepared.message, "err");
+                appendLog("✖ " + prepared.message);
+                setBusy(false);
+                return;
+            }
+
+            var nativeLaunch = launchAMEApplication();
+            if (!nativeLaunch.ok) {
+                appendLog("WARNING: " + nativeLaunch.message);
+            } else {
+                appendLog("Requested native Adobe Media Encoder launch.");
+            }
+            setStatus("Launching Adobe Media Encoder…", "busy");
+            window.setTimeout(function () {
+                queueFirstDraftMP4(0);
+            }, 3000);
+        });
+    }
+
+    function queueFirstDraftMP4(attempt) {
+        var currentAttempt = attempt || 0;
+        evalHost("up_queueFirstDraftMP4()", function (queued) {
+            if (queued.ok) {
+                appendLogMulti(queued.log);
+                setStatus(queued.message, "ok");
+                appendLog("✔ " + queued.message);
+                setBusy(false);
+                return;
+            }
+
+            if (currentAttempt < 60 &&
+                    /not ready to accept/i.test(String(queued.message || ""))) {
+                if (currentAttempt > 0 && currentAttempt % 10 === 0) {
+                    appendLog("   Waiting for Adobe Media Encoder…");
+                }
+                window.setTimeout(function () {
+                    queueFirstDraftMP4(currentAttempt + 1);
+                }, 1000);
+                return;
+            }
+
+            appendLogMulti(queued.log);
+            var message = currentAttempt >= 60 ?
+                "Adobe Media Encoder did not become ready within 60 seconds. " +
+                    "The draft MP4 was not queued." :
+                queued.message;
+            setStatus(message, "err");
+            appendLog("✖ " + message);
+            setBusy(false);
+        });
+    }
+
     function waitForAudioPresetHelper(helper, presetName, callback, attempt) {
         var currentAttempt = attempt || 0;
         if (!helperIsRunning(helper.pid)) {
@@ -526,11 +647,21 @@
             }, 300);
             return;
         }
-        if (currentAttempt >= 250) {
+        // Applying an Audio Channels preset is synchronous inside Premiere.
+        // A batch of long MXF clips can keep the AppleScript process blocked
+        // well beyond the old 25-second limit even though Premiere is still
+        // working normally. Allow up to two minutes before treating it as a
+        // genuine stall; the helper exits immediately when Premiere finishes.
+        if (currentAttempt === 300 || currentAttempt === 600 ||
+                currentAttempt === 900) {
+            appendLog("   Premiere is still applying " + presetName + "…");
+        }
+        if (currentAttempt >= 1200) {
             terminateProcess(helper.pid);
             callback({
                 ok: false,
-                message: "Timed out while applying " + presetName + ".",
+                message: "Timed out after two minutes while applying " +
+                    presetName + ".",
                 log: ""
             });
             return;
@@ -569,9 +700,15 @@
         if (!helperIsRunning(helper.pid)) {
             window.setTimeout(function () {
                 if (helper.stderr) {
+                    var fallback = sequenceName === "TALK track layout" ?
+                        "Premiere did not complete Sequence > Add Tracks. " +
+                            "Confirm the Timeline is active and retry." :
+                        "Premiere did not complete the native multicam dialog.";
                     callback({
                         ok: false,
-                        message: "Multicam helper failed: " + helper.stderr,
+                        message: (sequenceName === "TALK track layout" ?
+                            "TALK track helper failed: " : "Multicam helper failed: ") +
+                            helperErrorDetail(helper.stderr, fallback),
                         log: ""
                     });
                 } else {
@@ -687,9 +824,28 @@
             }
 
             function finalizeLayout() {
-                window.setTimeout(function () {
-                    evalHost("up_finalizeTalkMulticam()", callback);
-                }, 400);
+                function runPlacementPass(attempt) {
+                    evalHost("up_finalizeTalkMulticam()", function (pass) {
+                        var waiting = pass.ok && String(pass.message || "") ===
+                            "Waiting for Premiere to refresh TALK placements.";
+                        if (!waiting || attempt >= 5) {
+                            if (waiting) {
+                                pass.ok = false;
+                                pass.message = "Premiere did not refresh the staged " +
+                                    "TALK placements. Original WAV clips were preserved; " +
+                                    "close and reopen the TALK timeline, then retry.";
+                            }
+                            callback(pass);
+                            return;
+                        }
+                        appendLogMulti(pass.log);
+                        appendLog("   Premiere refresh pass " + (attempt + 1) + "/5…");
+                        window.setTimeout(function () {
+                            runPlacementPass(attempt + 1);
+                        }, 1200);
+                    });
+                }
+                window.setTimeout(function () { runPlacementPass(0); }, 400);
             }
 
             if (!layout.trackSetupNeeded) {
@@ -711,7 +867,7 @@
                             appendLog("   WARNING: The macOS helper reported an " +
                                 "error after Premiere created the TALK tracks.");
                         }
-                        appendLog("\u2714 Prepared V1-V5/A1-A5 tracks.");
+                        appendLog("\u2714 Prepared V1-V5; existing audio tracks retained.");
                         finalizeLayout();
                     } else {
                         callback(helperResult.ok ? rechecked : helperResult);
@@ -782,13 +938,42 @@
                         if (!opened.ok) {
                             setStatus(opened.message, "err");
                             appendLog("\u2716 " + opened.message);
-                        } else {
-                            var done = "INTRO and TALK multicams are ready and open.";
-                            appendLog("\u2714 " + opened.message);
-                            setStatus(done, "ok");
-                            appendLog("\u2714 " + done);
+                            refreshSetupStatusSoon();
+                            setBusy(false);
+                            return;
                         }
-                        setBusy(false);
+                        appendLog("\u2714 " + opened.message);
+                        setStatus("Applying Lumetri to multicam clips…", "busy");
+                        evalHost("up_applyLumetriEpisodeMulticams()", function (colored) {
+                            appendLogMulti(colored.log);
+                            if (!colored.ok) {
+                                setStatus(colored.message, "err");
+                                appendLog("\u2716 " + colored.message);
+                                refreshSetupStatusSoon();
+                                setBusy(false);
+                            } else {
+                                appendLog("\u2714 " + colored.message);
+                                setStatus("Analyzing both multicam camera groups…", "busy");
+                                window.UnscriptedIntelligentColor
+                                    .autoAnalyzeEpisodeMulticams()
+                                    .then(function (colorResult) {
+                                        var done = "INTRO and TALK multicams are ready with intelligent color.";
+                                        appendLogMulti(colorResult.log);
+                                        setStatus(done, "ok");
+                                        appendLog("\u2714 " + done);
+                                        refreshSetupStatusSoon();
+                                        window.setTimeout(refreshEpisodeSetupStatus, 1800);
+                                        setBusy(false);
+                                    }).catch(function (colorError) {
+                                        var message = "Multicams are ready, but automatic camera color failed: " +
+                                            colorError.message;
+                                        setStatus(message, "err");
+                                        appendLog("\u2716 " + message);
+                                        refreshSetupStatusSoon();
+                                        setBusy(false);
+                                    });
+                            }
+                        });
                     });
                 });
             });
@@ -907,21 +1092,213 @@
         });
     }
 
-    els.markClips.addEventListener("click", openGoogleDocsDialog);
-    els.closeGoogleDocs.addEventListener("click", closeGoogleDocsDialog);
-    els.cancelGoogleDocs.addEventListener("click", closeGoogleDocsDialog);
-    els.refreshGoogleDocs.addEventListener("click", refreshGoogleDocsList);
-    els.useLocalClips.addEventListener("click", markClipsFromLocalText);
-    els.saveGoogleDoc.addEventListener("click", saveSelectedGoogleDocAndMark);
-    els.googleDocsDialog.addEventListener("click", function (event) {
-        if (event.target && event.target.getAttribute("data-dialog-close") === "true") {
-            closeGoogleDocsDialog();
+    // ---- Auto Cut ---------------------------------------------------------
+
+    var NODE_CANDIDATES = [
+        "/opt/homebrew/bin/node",
+        "/usr/local/bin/node",
+        "/opt/local/bin/node",
+        "/usr/bin/node"
+    ];
+
+    var AUTO_CUT_CHUNK = 25;
+
+    function fileExists(filePath) {
+        try {
+            var stat = window.cep.fs.stat(filePath);
+            return !!(stat && stat.err === 0);
+        } catch (e) {
+            return false;
         }
+    }
+
+    function resolveNodePath() {
+        for (var i = 0; i < NODE_CANDIDATES.length; i++) {
+            if (fileExists(NODE_CANDIDATES[i])) { return NODE_CANDIDATES[i]; }
+        }
+        return null;
+    }
+
+    /**
+     * The analyzer emits newline-delimited JSON. CEP hands back arbitrary
+     * chunks, so lines are buffered until they are complete.
+     */
+    function launchAutoCutAnalyzer(inspect, onEvent, onExit) {
+        var extensionPath = cs.getSystemPath(SystemPath.EXTENSION);
+        var nodePath = resolveNodePath();
+        if (!nodePath) {
+            onExit("Node.js was not found. Install it with: brew install node");
+            return;
+        }
+
+        var launched = window.cep.process.createProcess(
+            nodePath,
+            extensionPath + "/scripts/autocut/analyze.js",
+            inspect.jobPath,
+            inspect.planPath,
+            extensionPath + "/config/autocut.json"
+        );
+        if (!launched || launched.err !== 0 || !launched.data) {
+            onExit("Could not start the Auto Cut analyzer.");
+            return;
+        }
+
+        var pid = launched.data;
+        var buffer = "";
+        var stderr = "";
+        var settled = false;
+
+        function consume(text) {
+            buffer += text;
+            var newline = buffer.indexOf("\n");
+            while (newline !== -1) {
+                var line = buffer.substring(0, newline).replace(/\r$/, "");
+                buffer = buffer.substring(newline + 1);
+                if (line) {
+                    try { onEvent(JSON.parse(line)); } catch (e) { appendLog("   " + line); }
+                }
+                newline = buffer.indexOf("\n");
+            }
+        }
+
+        try {
+            window.cep.process.stdout(pid, function (chunk) {
+                consume(typeof chunk === "string" ? chunk : (chunk && chunk.data) || "");
+            });
+            window.cep.process.stderr(pid, function (chunk) {
+                stderr += typeof chunk === "string" ? chunk : (chunk && chunk.data) || "";
+            });
+        } catch (e) {}
+
+        function poll(attempt) {
+            if (helperIsRunning(pid)) {
+                if (attempt >= 36000) {
+                    terminateProcess(pid);
+                    if (!settled) { settled = true; onExit("Auto Cut analysis timed out."); }
+                    return;
+                }
+                window.setTimeout(function () { poll(attempt + 1); }, 100);
+                return;
+            }
+            // Let the last stdout chunk land before deciding how it ended.
+            window.setTimeout(function () {
+                if (settled) { return; }
+                settled = true;
+                consume(buffer.indexOf("\n") === -1 ? "\n" : "");
+                onExit(stderr.trim() ? stderr.trim().split("\n").pop() : null);
+            }, 600);
+        }
+
+        poll(0);
+    }
+
+    function applyAutoCutChunk(fromIndex, total) {
+        evalHost("up_autoCutApplyChunk(" + fromIndex + ", " + AUTO_CUT_CHUNK + ")",
+            function (chunk) {
+                appendLogMulti(chunk.log);
+                if (!chunk.ok) {
+                    setStatus(chunk.message, "err");
+                    appendLog("\u2716 " + chunk.message);
+                    setBusy(false);
+                    return;
+                }
+                setStatus("Building shot " + chunk.nextIndex + " of " + total + "\u2026",
+                    "busy");
+                if (!chunk.done) {
+                    window.setTimeout(function () {
+                        applyAutoCutChunk(chunk.nextIndex, total);
+                    }, 0);
+                    return;
+                }
+                var done = "Auto Cut placed " + total + " shots on the top video track.";
+                setStatus(done, "ok");
+                appendLog("\u2714 " + done);
+                appendLog("   Delete that track's clips to undo, then re-run to try " +
+                    "different rules from config/autocut.json.");
+                setBusy(false);
+            });
+    }
+
+    function runAutoCutWorkflow() {
+        setBusy(true);
+        setStatus("Reading the timeline\u2026", "busy");
+        appendLog("\u25B6 Auto Cut");
+
+        evalHost("up_autoCutInspect()", function (inspect) {
+            appendLogMulti(inspect.log);
+            if (!inspect.ok) {
+                setStatus(inspect.message, "err");
+                appendLog("\u2716 " + inspect.message);
+                setBusy(false);
+                return;
+            }
+            if (!isMacOS()) {
+                var unsupported = "Auto Cut currently requires macOS.";
+                setStatus(unsupported, "err");
+                appendLog("\u2716 " + unsupported);
+                setBusy(false);
+                return;
+            }
+
+            setStatus("Listening to the microphones\u2026", "busy");
+            var result = null;
+
+            launchAutoCutAnalyzer(inspect, function (event) {
+                if (event.event === "progress") {
+                    setStatus(event.message, "busy");
+                    appendLog("   " + event.message);
+                } else if (event.event === "result") {
+                    result = event;
+                }
+            }, function (error) {
+                if (!result) {
+                    var message = error || "The Auto Cut analyzer stopped unexpectedly.";
+                    setStatus(message, "err");
+                    appendLog("\u2716 " + message);
+                    setBusy(false);
+                    return;
+                }
+                if (!result.ok) {
+                    setStatus(result.message, "err");
+                    appendLog("\u2716 " + result.message);
+                    setBusy(false);
+                    return;
+                }
+
+                for (var s = 0; s < result.speakers.length; s++) {
+                    var speaker = result.speakers[s];
+                    appendLog("   " + speaker.label + ": " +
+                        Math.round(speaker.speakingSeconds) + "s speaking.");
+                }
+                appendLog("   " + result.summary.cutCount + " shots, average " +
+                    result.summary.averageShotSeconds.toFixed(1) + "s.");
+                for (var h = 0; h < result.summary.shots.length; h++) {
+                    var share = result.summary.shots[h];
+                    appendLog("   " + share.shot + ": " +
+                        Math.round(share.share * 100) + "% of screen time.");
+                }
+
+                setStatus("Building the cut\u2026", "busy");
+                evalHost("up_autoCutBegin()", function (begin) {
+                    appendLogMulti(begin.log);
+                    if (!begin.ok) {
+                        setStatus(begin.message, "err");
+                        appendLog("\u2716 " + begin.message);
+                        setBusy(false);
+                        return;
+                    }
+                    applyAutoCutChunk(0, begin.count);
+                });
+            });
+        });
+    }
+
+    els.markClips.addEventListener("click", function () {
+        runTask("Marking clips", "up_markClips()");
     });
-    document.addEventListener("keydown", function (event) {
-        if (event.key === "Escape" && !els.googleDocsDialog.hidden) {
-            closeGoogleDocsDialog();
-        }
+
+    els.autoCut.addEventListener("click", function () {
+        runAutoCutWorkflow();
     });
 
     els.importFootage.addEventListener("click", function () {
@@ -936,12 +1313,16 @@
         runFinishTalkWorkflow();
     });
 
-    els.collectEpisode.addEventListener("click", function () {
-        runTask("Collecting and saving episode", "up_collectAndSaveEpisode()");
+    els.exportDraftMP4.addEventListener("click", function () {
+        runFirstDraftMP4Workflow();
+    });
+
+    els.exportOMF.addEventListener("click", function () {
+        runFirstDraftOMFWorkflow();
     });
 
     els.render.addEventListener("click", function () {
-        runTask("Queueing exports in AME", "up_renderUnscripted()");
+        runTask("Queueing final exports", "up_renderUnscripted()");
     });
 
     els.clearLog.addEventListener("click", function () {
@@ -959,6 +1340,10 @@
 
     setStatus("Ready.");
     appendLog("Unscripted-Podcast panel loaded.");
+    try {
+        cs.addEventListener("com.smart.camera.color.applied",
+            refreshEpisodeSetupStatus);
+    } catch (colorEventError) {}
+    window.addEventListener("focus", refreshEpisodeSetupStatus);
     refreshEpisodeSetupStatus();
-
 })();
