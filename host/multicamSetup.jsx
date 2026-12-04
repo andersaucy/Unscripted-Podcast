@@ -246,12 +246,17 @@ function up_previewEpisodeMulticams() {
         if (talkExists) {
             __log.push(talkName + " already exists; it will be skipped.");
         } else {
-            var talk = up_mc_buildGroup("talk", context);
-            if (!talk.ok) {
-                return up_result(false, talk.message, __log);
+            var talkItems = up_mc_talkItems(context);
+            if (talkItems.ok && talkItems.items.length === 0) {
+                __log.push("No TALK files found; skipping " + talkName + " creation.");
+            } else {
+                var talk = up_mc_buildGroup("talk", context);
+                if (!talk.ok) {
+                    return up_result(false, talk.message, __log);
+                }
+                up_mc_logGroup(talk, __log);
+                pending.push(talkName);
             }
-            up_mc_logGroup(talk, __log);
-            pending.push(talkName);
         }
 
         return up_result(true, pending.length > 0 ?
@@ -285,12 +290,19 @@ function up_prepareEpisodeMulticam(groupKey) {
                 __log);
         }
         
-        // Check if INTRO files exist before attempting to build intro group
+        // An episode that has no media for this group is a skip, not a failure.
         if (normalizedKey === "intro") {
             var introItems = up_mc_introItems(context);
             if (introItems.items.length === 0) {
                 return up_result(true,
                     "No INTRO files found; skipped " + expectedName + " creation.",
+                    __log);
+            }
+        } else {
+            var talkGroupItems = up_mc_talkItems(context);
+            if (talkGroupItems.ok && talkGroupItems.items.length === 0) {
+                return up_result(true,
+                    "No TALK files found; skipped " + expectedName + " creation.",
                     __log);
             }
         }
@@ -650,11 +662,7 @@ function up_mc_talkItems(context) {
         }
     }
     if (cameras.length === 0) {
-        return {
-            ok: false,
-            message: "No non-INTRO PODCAST" + context.podcastNumber +
-                " CAM# video files were found."
-        };
+        return { ok: true, stem: "TALK", items: [] };
     }
 
     var stems = {};
