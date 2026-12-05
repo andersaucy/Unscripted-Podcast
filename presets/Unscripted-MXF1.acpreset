@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<PremiereData Version="3">
+	<AudioChannelsPreset ObjectRef="1"/>
+	<AudioChannelsPreset ObjectID="1" ClassID="203b9723-65bd-4b4f-bd04-bf9fbcc4e9f2" Version="1">
+		<ID>cb28e9cb-7139-4271-9ea5-b335d34e38ec</ID>
+		<Name>Unscripted-MXF1</Name>
+		<AudioClipChannelGroups ObjectRef="2"/>
+	</AudioChannelsPreset>
+	<ClipChannelGroupVectorSerializer ObjectID="2" ClassID="a3127a8c-95d4-456e-a7f5-171b3f922426" Version="1">
+		<ClipChannelVectors Version="1">
+			<ClipChannelVectorItem Index="0" ObjectRef="3"/>
+		</ClipChannelVectors>
+	</ClipChannelGroupVectorSerializer>
+	<ClipChannelVectorSerializer ObjectID="3" ClassID="333d203b-3a53-4195-8894-fc7523ff3dc7" Version="1">
+		<ChannelType>0</ChannelType>
+		<ClipChannels Version="1">
+			<ClipChannelItem Index="0" ObjectRef="4"/>
+		</ClipChannels>
+	</ClipChannelVectorSerializer>
+	<ClipChannelSerializer ObjectID="4" ClassID="5c89aa7a-89a6-4483-becd-f2b1def42316" Version="1">
+		<SourceClipIndex>0</SourceClipIndex>
+		<mSourceChannelIndex>0</mSourceChannelIndex>
+	</ClipChannelSerializer>
+</PremiereData>
