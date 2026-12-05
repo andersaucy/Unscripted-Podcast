@@ -176,12 +176,30 @@ function up_finalizeFirstDraftOMFExport() {
     }
 }
 
+// AME keeps presets under a per-version folder. Pinning that to one version
+// means the export dies with "preset not found" on any machine running a
+// different Premiere — which is the normal case for the second edit machine.
+// Take the highest version that actually holds the preset.
+function up_firstDraftFindPreset(fileName) {
+    var base = Folder.myDocuments.fsName + "/Adobe/Adobe Media Encoder";
+    var best = null, bestVer = -1;
+    try {
+        var root = new Folder(base);
+        var dirs = root.exists && root.getFiles ? root.getFiles() : [];
+        for (var i = 0; i < dirs.length; i++) {
+            var ver = parseFloat(decodeURI(dirs[i].name));
+            if (isNaN(ver)) { continue; }
+            var candidate = new File(dirs[i].fsName + "/Presets/" + fileName);
+            if (candidate.exists && ver > bestVer) { bestVer = ver; best = candidate.fsName; }
+        }
+    } catch (e) { best = null; }
+    return best || (base + "/26.0/Presets/" + fileName);
+}
+
 function up_prepareFirstDraftMP4Export() {
     var __log = [];
     var MP4_OUTPUT_FOLDER = Folder.desktop.fsName + "/Podcast Exports";
-    var PRESET_FOLDER = Folder.myDocuments.fsName +
-        "/Adobe/Adobe Media Encoder/26.0/Presets";
-    var MP4_PRESET = PRESET_FOLDER + "/Draft-Export.epr";
+    var MP4_PRESET = up_firstDraftFindPreset("Draft-Export.epr");
 
     try {
         UP_FIRST_DRAFT_MP4_EXPORT = null;
