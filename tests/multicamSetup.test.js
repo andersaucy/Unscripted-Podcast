@@ -104,7 +104,7 @@ function clipCollection(clips) {
     clips.numItems = clips.length;
     return clips;
 }
-function emptyTrack() { return { clips: clipCollection([]) }; }
+function emptyTrack() { return audioTrack([]); }
 function makeClip(projectItem, seconds, clips, duration) {
     var clipDuration = Number(duration || projectItem.duration || 0);
     var clip = {
@@ -167,8 +167,7 @@ for (var camera = 1; camera <= 4; camera++) {
 var videoTracks = [];
 for (camera = 0; camera < cameraItems.length; camera++) {
     var cameraTrack = emptyTrack();
-    cameraTrack.clips.push({ projectItem: cameraItems[camera], start: { seconds: 0 } });
-    cameraTrack.clips.numItems = cameraTrack.clips.length;
+    cameraTrack.overwriteClip(cameraItems[camera], 0);
     videoTracks.push(cameraTrack);
 }
 videoTracks.numTracks = videoTracks.length;
@@ -248,12 +247,16 @@ assert.deepStrictEqual(openedSequenceIds.slice(-2), ["intro-347-id", "talk-347-i
 
 var preparation = JSON.parse(context.up_prepareTalkTrackLayout());
 assert.strictEqual(preparation.ok, true, preparation.message);
-assert.strictEqual(preparation.videoTracksToAdd, 1);
+assert.strictEqual(preparation.videoTracksToAdd, 7);
 assert.strictEqual(preparation.audioTracksToAdd, 0);
 assert.strictEqual(preparation.audioAfterTrack, 0);
 
-// Simulate Premiere's Add Tracks result: only V2 is inserted after CAM1.
-videoTracks.splice(1, 0, emptyTrack());
+// Simulate Premiere's Add Tracks result: the V1-V8 layout needs seven tracks
+// inserted after CAM1, which pushes CAM2-4 up to V9-V11 until Finish TALK
+// moves them down to V6-V8.
+for (var added = 0; added < 7; added++) {
+    videoTracks.splice(1, 0, emptyTrack());
+}
 videoTracks.numTracks = videoTracks.length;
 
 // Simulate the editor's manual WAV layout. The automation recognizes these

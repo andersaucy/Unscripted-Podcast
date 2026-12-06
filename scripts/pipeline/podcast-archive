@@ -1,0 +1,336 @@
+#!/usr/bin/env python3
+"""Copy a finished episode out of Dropbox onto an archive drive.
+
+Until episode 359 the camera cards were offloaded to a portable drive and the
+whole episode folder was copied from there onto the archive drives. The
+pipeline now lands footage in Dropbox instead, so that drive is never written
+to and the archive stopped. This does the same job from the new source.
+
+An episode is spread across two Dropbox folders: the masters live under
+AU-CU-CU/RAW FOOTAGE and everything else (project, graphics, exports) under
+Podcast-Edit. The archive keeps the single-folder shape the earlier episodes
+use, so the drives stay consistent and an old episode and a new one look the
+same when you go looking for one in two years.
+
+Two things make this more than a copy. Masters that have been evicted to
+online-only have to be pulled back from Dropbox first, and that needs local
+disk that this machine does not necessarily have, so space is checked before
+anything is read rather than failing halfway. And every file is verified by
+checksum after it lands, because a backup that is silently half-written is
+worse than no backup: it is the one you find out about when you need it.
+
+Usage:
+  podcast-archive 362 --to /Volumes/WDTemp --dry-run
+  podcast-archive 362 --to /Volumes/WDTemp --date 20261130
+"""
+
+import argparse
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+CHUNK = 8 * 1024 * 1024
+# Headroom left on the system disk when pulling an online-only master back
+# down. Premiere, Dropbox and the OS all need room to work; filling the disk
+# to the last byte wedges the machine rather than failing this script.
+LOCAL_FLOOR_GB = 15
+
+# Regenerable by Premiere from the project and the media. They were archived
+# before only because the old flow copied the folder wholesale.
+SKIP_DIRS = {
+    "Adobe Premiere Pro Preview Files",
+    "Adobe Premiere Pro Audio Previews",
+    "Adobe Premiere Pro Video Previews",
+}
+SKIP_NAMES = {".DS_Store", "Icon\r"}
+
+
+def dropbox_root():
+    home = os.path.expanduser("~")
+    for candidate in (f"{home}/Dropbox", f"{home}/Library/CloudStorage/Dropbox"):
+        if os.path.isdir(os.path.join(candidate, "Podcast-Edit")):
+            return candidate
+    sys.exit("No Podcast-Edit under ~/Dropbox or ~/Library/CloudStorage/Dropbox.")
+
+
+def human(n):
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            return f"{n:.1f}{unit}" if unit != "B" else f"{n}B"
+        n /= 1024
+
+
+def free_bytes(path):
+    stat = os.statvfs(path)
+    return stat.f_bavail * stat.f_frsize
+
+
+def is_placeholder(path):
+    """Whether Dropbox has evicted this file to online-only.
+
+    A placeholder reports a size but occupies no blocks, and on this account
+    reports zero for both, so the xattr is the only reliable signal.
+    """
+    try:
+        return b"com.dropbox.placeholder" in subprocess.run(
+            ["xattr", path], capture_output=True
+        ).stdout
+    except OSError:
+        return False
+
+
+def find_episode(root, number):
+    """The two Dropbox folders holding this episode, and its full name."""
+    edit_root = os.path.join(root, "Podcast-Edit")
+    raw_root = os.path.join(root, "AU-CU-CU", "RAW FOOTAGE")
+    edit = raw = None
+    for entry in sorted(os.listdir(edit_root)):
+        if re.search(rf"\b{number}\b", entry) and os.path.isdir(
+            os.path.join(edit_root, entry)
+        ):
+            edit = os.path.join(edit_root, entry)
+            break
+    if os.path.isdir(raw_root):
+        for entry in sorted(os.listdir(raw_root)):
+            if re.search(rf"\b{number}\b", entry) and os.path.isdir(
+                os.path.join(raw_root, entry)
+            ):
+                raw = os.path.join(raw_root, entry)
+                break
+    if not edit and not raw:
+        sys.exit(f"No episode {number} under {edit_root} or {raw_root}")
+    return edit, raw
+
+
+def archive_name(edit, raw, number, date):
+    """The folder name to use on the drive, matching episodes 338-359.
+
+    Those are YYYYMMDD-PODCASTnnn-GUEST-NAME. The guest name is taken from the
+    master filenames, which already carry it in the right shape.
+    """
+    # The folder name carries the guest's full name; the master filenames
+    # abbreviate it to a first name, so prefer the folder.
+    source = edit or raw
+    guest = re.sub(rf"^Podcast\s*{number}\s*", "", os.path.basename(source))
+    guest = re.sub(r"[^A-Za-z0-9]+", "-", guest).strip("-").upper()
+    if not guest:
+        for entry in sorted(os.listdir(raw or edit)):
+            match = re.match(rf"PODCAST{number}-(.+?)-(?:CAM|AUDIO|ZENCASTR)", entry)
+            if match and match.group(1) != "INTRO-OUTRO":
+                guest = match.group(1)
+                break
+    return f"{date}-PODCAST{number}-{guest}"
+
+
+def collect(edit, raw):
+    """Every file to archive, as (source, path relative to the archive folder).
+
+    The masters are placed where the older archives keep them, in
+    01_Assets/Footage beside the project. A proxy of the same name is dropped
+    in favour of its master: the two differ only in quality, and the archive
+    is the place that should hold the better one.
+    """
+    items, seen = [], {}
+    if raw:
+        for folder, dirs, files in os.walk(raw):
+            dirs[:] = [d for d in dirs if d not in SKIP_DIRS and not d.startswith(".")]
+            for name in sorted(files):
+                if name in SKIP_NAMES or name.startswith("."):
+                    continue
+                rel = os.path.join(
+                    "01_Assets", "Footage", os.path.relpath(os.path.join(folder, name), raw)
+                )
+                items.append((os.path.join(folder, name), rel))
+                seen[name] = rel
+    if edit:
+        for folder, dirs, files in os.walk(edit):
+            dirs[:] = [d for d in dirs if d not in SKIP_DIRS and not d.startswith(".")]
+            for name in sorted(files):
+                if name in SKIP_NAMES or name.startswith("."):
+                    continue
+                if name in seen:
+                    continue
+                rel = os.path.relpath(os.path.join(folder, name), edit)
+                items.append((os.path.join(folder, name), rel))
+    return items
+
+
+def digest(path, progress=None):
+    h = hashlib.blake2b(digest_size=16)
+    done = 0
+    with open(path, "rb") as fh:
+        while True:
+            block = fh.read(CHUNK)
+            if not block:
+                break
+            h.update(block)
+            done += len(block)
+            if progress:
+                progress(done)
+    return h.hexdigest()
+
+
+def copy_verified(src, dst):
+    """Copy, hashing the source as it is read, then re-read the copy to check."""
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    partial = dst + ".partial"
+    h = hashlib.blake2b(digest_size=16)
+    with open(src, "rb") as fin, open(partial, "wb") as fout:
+        while True:
+            block = fin.read(CHUNK)
+            if not block:
+                break
+            h.update(block)
+            fout.write(block)
+    shutil.copystat(src, partial)
+    written = digest(partial)
+    if written != h.hexdigest():
+        os.remove(partial)
+        return None
+    os.replace(partial, dst)
+    return written
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("episode", help="episode number, e.g. 362")
+    parser.add_argument("--to", required=True, help="archive drive, e.g. /Volumes/WDTemp")
+    parser.add_argument("--date", help="shoot date YYYYMMDD for the folder name")
+    parser.add_argument("--show", default="China_Unscripted")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="re-read what is already archived and compare it to the source, "
+        "so a drive that has quietly rotted is found before it is needed",
+    )
+    parser.add_argument(
+        "--fast",
+        action="store_true",
+        help="skip re-reading each copy to verify it; faster, and worth less",
+    )
+    args = parser.parse_args()
+
+    if not os.path.isdir(args.to):
+        sys.exit(f"{args.to} is not mounted.")
+
+    root = dropbox_root()
+    edit, raw = find_episode(root, args.episode)
+    date = args.date
+    if not date:
+        source = raw or edit
+        newest = min(
+            (os.stat(os.path.join(source, f)).st_birthtime for f in os.listdir(source)),
+            default=None,
+        )
+        import datetime
+
+        date = datetime.datetime.fromtimestamp(newest).strftime("%Y%m%d")
+        print(f"note  no --date given; using {date} from the files. Override if wrong.")
+
+    name = archive_name(edit, raw, args.episode, date)
+    dest_root = os.path.join(args.to, args.show, name)
+    print(f"episode {args.episode}  ->  {dest_root}")
+    if edit:
+        print(f"  working folder  {edit}")
+    if raw:
+        print(f"  masters         {raw}")
+    print()
+
+    items = collect(edit, raw)
+    to_copy, present, placeholders, needed, corrupt = [], 0, [], 0, []
+    for src, rel in items:
+        dst = os.path.join(dest_root, rel)
+        placeholder = is_placeholder(src)
+        size = 0 if placeholder else os.path.getsize(src)
+        if not placeholder and os.path.exists(dst) and os.path.getsize(dst) == size:
+            # Matching size is enough to decide a file has already been copied,
+            # but not enough to decide the copy is still good: a drive that has
+            # rotted gives back the same number of wrong bytes. Re-reading both
+            # sides costs the whole size of the archive, so it is asked for
+            # rather than assumed.
+            if not args.check:
+                present += 1
+                continue
+            if digest(src) == digest(dst):
+                present += 1
+                continue
+            print(f"  CORRUPT  {rel} differs from the source; will be recopied")
+            corrupt.append(rel)
+        if placeholder:
+            placeholders.append(src)
+        to_copy.append((src, dst, rel, size, placeholder))
+        needed += size
+
+    print(f"  {len(items)} file(s) in the episode, {present} already archived")
+    if corrupt:
+        print(f"  {len(corrupt)} archived file(s) no longer match the source")
+    print(f"  {len(to_copy)} to copy, {human(needed)} of material that is on disk now")
+    if placeholders:
+        print(
+            f"  {len(placeholders)} file(s) are online-only in Dropbox and must be "
+            "downloaded first"
+        )
+
+    room = free_bytes(args.to)
+    print(f"  {human(room)} free on {args.to}")
+    if needed > room:
+        sys.exit(f"\nNot enough room on {args.to}: need {human(needed)}, have {human(room)}.")
+
+    if placeholders:
+        local_free = free_bytes(os.path.expanduser("~"))
+        floor = LOCAL_FLOOR_GB * 1024**3
+        print(f"  {human(local_free)} free on the system disk")
+        print(
+            "\nOnline-only files have to land on this Mac before they can be copied,\n"
+            f"and that needs headroom above {LOCAL_FLOOR_GB}GB. Free space first, or run\n"
+            "this from whichever Mac already has the episode downloaded."
+        )
+        if local_free < floor:
+            sys.exit("Refusing to start: the system disk is already below the floor.")
+
+    if args.dry_run:
+        print("\ndry run, nothing copied")
+        for _, _, rel, size, placeholder in to_copy[:15]:
+            mark = "online-only" if placeholder else human(size)
+            print(f"  {rel}  [{mark}]")
+        if len(to_copy) > 15:
+            print(f"  ... and {len(to_copy) - 15} more")
+        return 0
+
+    copied = failed = 0
+    for index, (src, dst, rel, size, placeholder) in enumerate(to_copy, 1):
+        if placeholder:
+            print(f"  [{index}/{len(to_copy)}] SKIP {rel} (online-only; download it first)")
+            failed += 1
+            continue
+        print(f"  [{index}/{len(to_copy)}] {rel}  {human(size)}", flush=True)
+        try:
+            if args.fast:
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                shutil.copy2(src, dst)
+                result = "copied"
+            else:
+                result = copy_verified(src, dst)
+        except OSError as err:
+            print(f"      FAILED {err}")
+            failed += 1
+            continue
+        if not result:
+            print("      FAILED checksum mismatch; the copy was removed")
+            failed += 1
+            continue
+        copied += 1
+
+    print(
+        f"\n{copied} copied, {present} already there, "
+        f"{len(corrupt)} repaired, {failed} failed"
+    )
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
