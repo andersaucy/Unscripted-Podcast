@@ -40,12 +40,12 @@ say() { printf '%s\n' "$*"; }
 
 # Premiere holds the project in memory and writes it back on save, so patching
 # the file underneath an open project would be silently undone on the next
-# save. Match on the executable path rather than a process name, which is
-# versioned and truncated.
+# save. Copying the files in is unaffected by that, so only the project rewrite
+# below is gated on this. Match on the executable path rather than a process
+# name, which is versioned and truncated.
+premiere_running=0
 if ps -Ao comm= | grep -q "/Adobe Premiere Pro"; then
-    red "Quit Premiere Pro first — it would overwrite the projects this fixes."
-    red "Save and close the project, then run this again."
-    exit 1
+    premiere_running=1
 fi
 
 say "Looking for the missing graphics on mounted drives..."
@@ -115,6 +115,18 @@ if [ "$copied" -eq 0 ] && [ "$missing" -gt 0 ]; then
     say "Mounted volumes right now:"
     ls -1 /Volumes
     exit 1
+fi
+
+if [ "$premiere_running" -eq 1 ]; then
+    say
+    green "$copied file(s) recovered into $SHARED."
+    red "Premiere Pro is open, so the projects were left untouched — rewriting"
+    red "one underneath an open session would be undone on the next save."
+    say
+    say "You can keep editing. To bring the clips back online right now, use"
+    say "Premiere's own Link Media on them; the files are in place for it to find."
+    say "Otherwise quit Premiere and run this again to clear the flags."
+    exit 0
 fi
 
 say
