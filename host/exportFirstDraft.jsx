@@ -150,7 +150,14 @@ function up_finalizeFirstDraftOMFExport() {
                     state.omfPath + ".", __log);
         }
 
+        // Premiere finishes the OMF container a moment before it flushes its
+        // export log, so checking once here used to skip the source-media
+        // check on every successful export.
         var omfLog = new File(state.omfLogPath);
+        for (var waited = 0; !omfLog.exists && waited < 15000; waited += 500) {
+            $.sleep(500);
+            omfLog = new File(state.omfLogPath);
+        }
         if (omfLog.exists && omfLog.open("r")) {
             var logText = omfLog.read();
             omfLog.close();

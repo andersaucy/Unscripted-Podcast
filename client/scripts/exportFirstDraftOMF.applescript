@@ -1,3 +1,48 @@
+-- macOS 26 ignores "set frontmost to true" on another process, so the helper
+-- can run its whole dialog sequence while Premiere sits in the background and
+-- every keystroke lands in whatever app the user left in front. Activating by
+-- bundle identifier still works, and nothing may be typed until it has.
+on activatePremiere(premiereProcess)
+    set bundleId to ""
+    try
+        set bundleId to bundle identifier of premiereProcess as text
+    end try
+    if bundleId is not "" then
+        try
+            with timeout of 20 seconds
+                tell application id bundleId to activate
+            end timeout
+        end try
+    end if
+    tell application "System Events"
+        tell premiereProcess
+            try
+                set frontmost to true
+            end try
+        end tell
+    end tell
+    return my premiereIsFront(premiereProcess, 100)
+end activatePremiere
+
+on premiereIsFront(premiereProcess, maxTicks)
+    tell application "System Events"
+        repeat with attempt from 1 to maxTicks
+            try
+                if frontmost of premiereProcess is true then return true
+            end try
+            delay 0.1
+        end repeat
+    end tell
+    return false
+end premiereIsFront
+
+on requireFront(premiereProcess)
+    if my premiereIsFront(premiereProcess, 1) then return
+    if my activatePremiere(premiereProcess) then return
+    error "Premiere Pro is not the front application, so macOS would send the " & ¬
+        "OMF keystrokes to another app. Click the Premiere window and run the export again."
+end requireFront
+
 on chooseComboValue(premiereProcess, comboBox, expectedValue)
     tell application "System Events"
         tell premiereProcess
@@ -14,7 +59,11 @@ on chooseComboValue(premiereProcess, comboBox, expectedValue)
     end tell
 end chooseComboValue
 
-on findWherePopup(uiContainer)
+-- macOS 26 hides most of the save panel's accessibility attributes, so the
+-- "Where:" popup is often unreadable. Report an empty value in that case
+-- rather than failing: the export is still confirmed by the OMF file landing
+-- at the requested path.
+on wherePopupValue(uiContainer)
     tell application "System Events"
         repeat with uiItem in entire contents of uiContainer
             try
@@ -24,13 +73,13 @@ on findWherePopup(uiContainer)
                     try
                         set itemDescription to description of uiItem as text
                     end try
-                    if itemDescription is "Where:" then return contents of uiItem
+                    if itemDescription is "Where:" then return value of uiItem as text
                 end if
             end try
         end repeat
     end tell
-    error "Premiere's OMF destination control is unavailable."
-end findWherePopup
+    return ""
+end wherePopupValue
 
 on lastPathComponent(posixPath)
     set oldDelimiters to AppleScript's text item delimiters
@@ -43,6 +92,7 @@ on lastPathComponent(posixPath)
 end lastPathComponent
 
 on navigateSavePanel(premiereProcess, saveWindow, outputFolder, outputFileName)
+    my requireFront(premiereProcess)
     tell application "System Events"
         tell premiereProcess
             perform action "AXRaise" of saveWindow
@@ -55,13 +105,11 @@ on navigateSavePanel(premiereProcess, saveWindow, outputFolder, outputFileName)
             keystroke outputFileName
 
             set expectedFolderName to my lastPathComponent(outputFolder)
-            try
-                set currentWherePopup to my findWherePopup(saveWindow)
-                if (value of currentWherePopup as text) is expectedFolderName then ¬
-                    return
-            end try
+            if my wherePopupValue(saveWindow) is expectedFolderName then return
 
-            key code 5 using {command down, shift down} -- Command-Shift-G
+            -- macOS 26 drops "key code 5" when it carries modifiers; the
+            -- keystroke form of Command-Shift-G still opens Go to Folder.
+            keystroke "g" using {command down, shift down}
 
             repeat with attempt from 1 to 100
                 if exists sheet 1 of saveWindow then exit repeat
@@ -85,10 +133,10 @@ on navigateSavePanel(premiereProcess, saveWindow, outputFolder, outputFileName)
             if exists sheet 1 of saveWindow then ¬
                 error "macOS did not finish navigating to the OMF output folder."
 
-            set wherePopup to my findWherePopup(saveWindow)
-            if (value of wherePopup as text) is not expectedFolderName then ¬
+            set actualFolderName to my wherePopupValue(saveWindow)
+            if actualFolderName is not "" and actualFolderName is not expectedFolderName then ¬
                 error "OMF destination verification failed. Expected " & ¬
-                    expectedFolderName & ", found " & (value of wherePopup as text) & "."
+                    expectedFolderName & ", found " & actualFolderName & "."
         end tell
     end tell
 end navigateSavePanel
@@ -128,6 +176,17 @@ on findPremiereProcess()
     end tell
 end findPremiereProcess
 
+-- CEP only reliably delivers osascript's first stderr chunk, which is the
+-- "script:offset:offset:" prefix, so the panel used to report a failure with
+-- no reason attached. Leave the reason in a file the panel can read instead.
+on reportFailure(errorPath, errorText)
+    if errorPath is "" then return
+    try
+        do shell script "printf '%s' " & quoted form of errorText & " > " & ¬
+            quoted form of errorPath
+    end try
+end reportFailure
+
 on run argv
     if (count of argv) is less than 4 then ¬
         error "Missing OMF title, folder, filename, or output path."
@@ -135,13 +194,30 @@ on run argv
     set outputFolder to item 2 of argv
     set outputFileName to item 3 of argv
     set outputPath to item 4 of argv
+    set errorPath to ""
+    if (count of argv) is greater than 4 then set errorPath to item 5 of argv
+    if errorPath is not "" then
+        try
+            do shell script "rm -f " & quoted form of errorPath
+        end try
+    end if
     set currentStage to "locating Premiere Pro"
 
     tell application "System Events"
         set premiereProcess to my findPremiereProcess()
+    end tell
 
+    set currentStage to "bringing Premiere Pro to the front"
+    if not my activatePremiere(premiereProcess) then
+        set activationError to "macOS would not bring Premiere Pro to the front, " & ¬
+            "so the OMF dialog could not be driven safely. Click the Premiere " & ¬
+            "window and run the export again."
+        my reportFailure(errorPath, activationError)
+        error activationError
+    end if
+
+    tell application "System Events"
         tell premiereProcess
-            set frontmost to true
             try
                 set currentStage to "opening File > Export > OMF"
                 click menu item "OMF..." of menu "Export" of menu item "Export" of ¬
@@ -155,6 +231,7 @@ on run argv
                     error "Timed out waiting for Premiere's OMF Export Settings dialog."
 
                 set currentStage to "configuring OMF export settings"
+                my requireFront(premiereProcess)
                 tell UI element "OMF Export Settings"
                     set value of text field 1 to omfTitle
                     my chooseComboValue(premiereProcess, combo box 1, "48000")
@@ -181,6 +258,7 @@ on run argv
                     outputFileName)
 
                 set currentStage to "submitting the OMF save dialog"
+                my requireFront(premiereProcess)
                 -- Save is the default action in NSSavePanel. Return is more
                 -- stable across macOS releases than another AXIdentifier or
                 -- button-label lookup.
@@ -220,12 +298,19 @@ on run argv
                     end if
                 end try
                 try
-                    if exists window "Save Sequence As OMF" then key code 53
+                    if exists window "Save Sequence As OMF" then
+                        try
+                            my requireFront(premiereProcess)
+                        end try
+                        key code 53
+                    end if
                 end try
                 if errorMessage is "" then set errorMessage to ¬
                     "System Events returned error " & errorNumber
-                error "OMF automation failed while " & currentStage & ": " & ¬
-                    errorMessage number errorNumber
+                set failureText to "OMF automation failed while " & currentStage & ¬
+                    ": " & errorMessage
+                my reportFailure(errorPath, failureText)
+                error failureText number errorNumber
             end try
         end tell
     end tell
