@@ -1,0 +1,275 @@
+#!/usr/bin/env python3
+"""Make a freshly seeded Premiere project open cleanly on either laptop.
+
+A project copied out of the Post Haste template carries two kinds of path that
+stop the machine opening it:
+
+Motion graphics templates are recorded at an absolute path inside the Post
+Haste template folder, which only exists on laptop 1. Seeding already copies
+them into "Motion Graphics Template Media" beside the project, so the fix is
+to point the project at its own copy, which sits at the same absolute path on
+both machines once the episode syncs.
+
+Two graphics went offline across drive migrations years ago and are on no
+surviving disk. Premiere decides whether to throw its modal "Where is the
+file?" dialog purely by looking for each Media node's file, and that dialog
+cannot be dismissed by scripting, so it strands whichever machine opens the
+episode first. A clip the user has explicitly taken offline is recorded as
+<OfflineReason>5</OfflineReason> and Premiere then opens straight through.
+Writing that here reaches the same state without anyone at the keyboard.
+
+Only media that is absolute and absent is marked, so a project whose footage
+simply is not mounted yet must not be run through this. The intended call site
+is immediately after seeding, when the only media present is the template's
+own graphics.
+"""
+
+import argparse
+import gzip
+import os
+import posixpath
+import re
+import shutil
+import sys
+import xml.etree.ElementTree as ET
+
+OFFLINE_FILE_NOT_FOUND = b"5"
+MOGRT_DIR = "Motion Graphics Template Media"
+MEDIA_BLOCK = re.compile(rb"<Media [^>]*?>.*?</Media>", re.S)
+ABSOLUTE_PATH_ELEMENT = re.compile(
+    rb"(<(?:ActualMediaFilePath|FilePath)>)([^<]*)(</)"
+)
+RELATIVE_PATH_ELEMENT = re.compile(rb"(<RelativePath>)([^<]*)(</)")
+OFFLINE_ANCHOR = re.compile(rb"(?P<indent>[ \t]*)<ContentAndMetadataState>")
+OFFLINE_NOT_FOUND_ELEMENT = re.compile(
+    rb"[ \t]*<OfflineReason>" + OFFLINE_FILE_NOT_FOUND + rb"</OfflineReason>\r?\n?"
+)
+
+
+def read_project(path):
+    with open(path, "rb") as fh:
+        if fh.read(2) != b"\x1f\x8b":
+            raise SystemExit(f"{path}: not a gzipped .prproj")
+    with gzip.open(path, "rb") as fh:
+        return fh.read()
+
+
+def write_project(path, payload):
+    # Premiere writes maximum compression and stores the original name in the
+    # gzip header; match it so the file is indistinguishable from one it wrote.
+    with open(path, "wb") as raw:
+        with gzip.GzipFile(
+            filename=os.path.basename(path), mode="wb", compresslevel=9, fileobj=raw
+        ) as fh:
+            fh.write(payload)
+
+
+def decode(value):
+    return value.decode("utf-8", "replace")
+
+
+def title_of(block):
+    match = re.search(rb"<Title>([^<]*)</Title>", block)
+    return decode(match.group(1)) if match else "(untitled)"
+
+
+def absolute_paths(block):
+    # Synthetic clips (colour mattes, transparent video) carry a numeric id
+    # rather than a path. They have no file to find and never prompt.
+    return [
+        decode(m.group(2))
+        for m in ABSOLUTE_PATH_ELEMENT.finditer(block)
+        if m.group(2).startswith(b"/")
+    ]
+
+
+def local_mogrt(path, project_dir):
+    """Where this motion graphics template lives beside the project, if it does."""
+    marker = "/" + MOGRT_DIR + "/"
+    if marker not in path:
+        return None
+    tail = path.split(marker, 1)[1]
+    local = os.path.join(project_dir, MOGRT_DIR, tail)
+    return local if os.path.exists(local) else None
+
+
+def repoint_mogrt(block, project_dir, report):
+    for path in absolute_paths(block):
+        local = local_mogrt(path, project_dir)
+        if not local or local == path:
+            continue
+        report.append((title_of(block), path, local))
+        encoded = local.encode("utf-8")
+        block = ABSOLUTE_PATH_ELEMENT.sub(
+            lambda m: m.group(1) + encoded + m.group(3)
+            if m.group(2) == path.encode("utf-8")
+            else m.group(0),
+            block,
+        )
+        # Premiere keeps a relative hint alongside the absolute path. Leaving
+        # one that walks out to the template folder gives it a second wrong
+        # place to look on the machine that lacks it.
+        relative = posixpath.join(".", MOGRT_DIR, path.split("/" + MOGRT_DIR + "/", 1)[1])
+        block = RELATIVE_PATH_ELEMENT.sub(
+            lambda m: m.group(1) + relative.encode("utf-8") + m.group(3)
+            if MOGRT_DIR.encode() in m.group(2)
+            else m.group(0),
+            block,
+        )
+        break
+    return block
+
+
+def climbs(path):
+    """How many directories a relative path walks up before descending."""
+    count = 0
+    for part in path.split("/"):
+        if part == "..":
+            count += 1
+        elif part not in (".", ""):
+            break
+    return count
+
+
+def repair_relative(block, project_dir, report):
+    """Give Premiere a relative hint that survives a different home folder.
+
+    Premiere records the shared graphics as a relative path that walks ten
+    levels up to the filesystem root and back down through /Users/<name>, so
+    it resolves only on a machine with the same user name and is no more
+    portable than the absolute path beside it. Rewriting it as a genuine
+    relative path leaves a second route to the file that depends on the folder
+    layout rather than on who is logged in.
+    """
+    paths = absolute_paths(block)
+    if not paths:
+        return block
+    target = paths[0]
+    better = posixpath.relpath(target, project_dir)
+
+    def replace(match):
+        existing = decode(match.group(2))
+        if not existing or posixpath.isabs(existing):
+            return match.group(0)
+        if posixpath.normpath(posixpath.join(project_dir, existing)) != target:
+            return match.group(0)
+        if climbs(existing) <= climbs(better):
+            return match.group(0)
+        return match.group(1) + better.encode("utf-8") + match.group(3)
+
+    patched = RELATIVE_PATH_ELEMENT.sub(replace, block)
+    if patched != block:
+        report.append((title_of(block), better))
+    return patched
+
+
+def mark_offline(block, marked, already, unmarkable, restored):
+    paths = absolute_paths(block)
+    if not paths:
+        return block
+    if any(os.path.exists(p) for p in paths):
+        # A file that was missing when the project was seeded can come back:
+        # the two template graphics live on a drive that is sometimes plugged
+        # in. Premiere keeps showing a clip as offline until something clears
+        # the flag, so dropping the file in place is not enough on its own.
+        # Only the file-not-found reason is cleared; a clip offline for any
+        # other reason is the user's doing and is left alone.
+        without = OFFLINE_NOT_FOUND_ELEMENT.sub(b"", block)
+        if without != block:
+            restored.append((title_of(block), paths[0]))
+        return without
+    if b"<OfflineReason>" in block:
+        already.append((title_of(block), paths[0]))
+        return block
+    anchor = OFFLINE_ANCHOR.search(block)
+    if not anchor:
+        unmarkable.append((title_of(block), paths[0]))
+        return block
+    element = b"%s<OfflineReason>%s</OfflineReason>\n" % (
+        anchor.group("indent"),
+        OFFLINE_FILE_NOT_FOUND,
+    )
+    marked.append((title_of(block), paths[0]))
+    return block[: anchor.start()] + element + block[anchor.start() :]
+
+
+def process(payload, project_dir):
+    repointed, rehinted, marked, already, unmarkable, restored = [], [], [], [], [], []
+
+    def patch(match):
+        block = repoint_mogrt(match.group(0), project_dir, repointed)
+        block = repair_relative(block, project_dir, rehinted)
+        return mark_offline(block, marked, already, unmarkable, restored)
+
+    patched = MEDIA_BLOCK.sub(patch, payload)
+    return patched, repointed, rehinted, marked, already, unmarkable, restored
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("project")
+    parser.add_argument(
+        "--no-backup", action="store_true", help="skip writing a .bak alongside"
+    )
+    parser.add_argument(
+        "--dry-run", action="store_true", help="report what would change only"
+    )
+    args = parser.parse_args()
+
+    project_dir = os.path.dirname(os.path.abspath(args.project))
+    payload = read_project(args.project)
+    patched, repointed, rehinted, marked, already, unmarkable, restored = process(
+        payload, project_dir
+    )
+
+    for title, old, new in repointed:
+        print(f"  repointed        {title}\n                     {old}\n                  -> {new}")
+    for title, path in rehinted:
+        print(f"  relative hint    {title}  [{path}]")
+    for title, path in restored:
+        print(f"  back online      {title}  [{path}]")
+    for title, path in already:
+        print(f"  already offline  {title}  [{path}]")
+    for title, path in marked:
+        print(f"  marked offline   {title}  [{path}]")
+    for title, path in unmarkable:
+        print(f"  CANNOT MARK      {title}  [{path}]", file=sys.stderr)
+
+    if patched == payload:
+        print(f"{args.project}: already portable")
+        return 1 if unmarkable else 0
+
+    # A malformed project fails silently as a freeze on open, so prove the
+    # result still parses before putting it anywhere Premiere will find it.
+    try:
+        ET.fromstring(patched)
+    except ET.ParseError as exc:
+        raise SystemExit(f"refusing to write: patched XML is malformed ({exc})")
+
+    if args.dry_run:
+        print(
+            f"{args.project}: dry run, {len(repointed)} repointed, "
+            f"{len(rehinted)} relative hints, {len(marked)} marked offline, "
+            f"{len(restored)} back online"
+        )
+        return 0
+
+    if not args.no_backup:
+        backup = args.project + ".pre-portable.bak"
+        shutil.copy2(args.project, backup)
+        print(f"  backup           {backup}")
+
+    write_project(args.project, patched)
+    if read_project(args.project) != patched:
+        raise SystemExit("round-trip check failed; restore from the backup")
+
+    print(
+        f"{args.project}: {len(repointed)} repointed, "
+        f"{len(rehinted)} relative hints, {len(marked)} marked offline, "
+        f"{len(restored)} back online"
+    )
+    return 1 if unmarkable else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
