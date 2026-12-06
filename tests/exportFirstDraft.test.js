@@ -59,6 +59,7 @@ var context = {
     File: MockFile,
     Number: Number,
     String: String,
+    $: { getenv: function (name) { return name === "HOME" ? "/Home" : null; } },
     up_escapeJSON: escapeJSON,
     app: {
         project: {
@@ -114,18 +115,39 @@ assert.strictEqual(rejected.ok, false);
 assert.strictEqual(calls.encode, null, "bad OMF must not queue the MP4");
 
 // The draft MP4 is a separate job: prepare launches AME, queue hands off.
+// It lands in the episode's own 02_Exports, beside the OMF, rather than on
+// the desktop: the draft is part of the episode and has to travel with it.
 var mp4Prepared = JSON.parse(context.up_prepareFirstDraftMP4Export());
 assert.strictEqual(mp4Prepared.ok, true, mp4Prepared.message + "\n" + mp4Prepared.log);
 assert.strictEqual(calls.launch, 1, "preparing the MP4 should request an AME launch");
 assert.strictEqual(calls.encode, null, "queue must wait for AME initialization");
-assert.strictEqual(mp4Prepared.mp4Path, "/Desktop/Podcast Exports/351 LowRes_v1.mp4");
+assert.strictEqual(mp4Prepared.mp4Path, "/Episode/02_Exports/351 LowRes_v1.mp4");
 
 var queued = JSON.parse(context.up_queueFirstDraftMP4());
 assert.strictEqual(queued.ok, true, queued.message + "\n" + queued.log);
 assert(calls.encode, "MP4 should queue once AME is running");
 assert.strictEqual(calls.encode[0], sequence);
-assert.strictEqual(calls.encode[1], "/Desktop/Podcast Exports/351 LowRes_v1.mp4");
+assert.strictEqual(calls.encode[1], "/Episode/02_Exports/351 LowRes_v1.mp4");
 assert.strictEqual(calls.encode[2], DRAFT_PRESET);
+
+// A machine whose boot volume is too full for the draft names somewhere else.
+// Media Encoder does not fail when it runs out of room — it stops writing and
+// idles — so the escape hatch matters more than the error message would.
+var OVERRIDE = "/Home/.unscripted-export-destination";
+existing[OVERRIDE] = true;
+fileContents[OVERRIDE] = "/Volumes/Drive/02_Exports\n";
+calls.encode = null;
+var redirected = JSON.parse(context.up_prepareFirstDraftMP4Export());
+assert.strictEqual(redirected.ok, true, redirected.message + "\n" + redirected.log);
+assert.strictEqual(redirected.mp4Path, "/Volumes/Drive/02_Exports/351 LowRes_v1.mp4");
+
+// Trailing whitespace and a second line are tolerated; a blank file is not an
+// instruction to export nowhere, it just means no override.
+fileContents[OVERRIDE] = "   \n";
+var blankOverride = JSON.parse(context.up_prepareFirstDraftMP4Export());
+assert.strictEqual(blankOverride.mp4Path, "/Episode/02_Exports/351 LowRes_v1.mp4");
+delete existing[OVERRIDE];
+calls.encode = null;
 
 // AME can refuse the job while it is still starting up; the prepared state
 // has to survive so the panel can retry instead of re-exporting.

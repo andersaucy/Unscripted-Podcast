@@ -196,9 +196,29 @@ function up_firstDraftFindPreset(fileName) {
     return best || (base + "/26.0/Presets/" + fileName);
 }
 
+// Somewhere other than the default to put the draft, named by the machine
+// rather than by the project. The file holding it stays out of Dropbox on
+// purpose: it points at a local drive, and the other machine has no such
+// drive, so syncing it would send that machine's export somewhere that does
+// not exist.
+function up_firstDraftDestinationOverride() {
+    var home = null;
+    try { home = $.getenv("HOME"); } catch (e) { home = null; }
+    if (!home) { return null; }
+    var marker = new File(home + "/.unscripted-export-destination");
+    if (!marker.exists) { return null; }
+    var raw = "";
+    try {
+        marker.open("r");
+        raw = marker.read();
+        marker.close();
+    } catch (e) { return null; }
+    var wanted = String(raw).split(/[\r\n]/)[0];
+    return wanted.replace(/^\s+|\s+$/g, "") || null;
+}
+
 function up_prepareFirstDraftMP4Export() {
     var __log = [];
-    var MP4_OUTPUT_FOLDER = Folder.desktop.fsName + "/Podcast Exports";
     var MP4_PRESET = up_firstDraftFindPreset("Draft-Export.epr");
 
     try {
@@ -216,10 +236,38 @@ function up_prepareFirstDraftMP4Export() {
         }
 
         var sequence = up_firstDraftActiveSequence(__log, "draft MP4 export");
-        var mp4Folder = up_firstDraftEnsureFolder(MP4_OUTPUT_FOLDER);
+
+        // This used to be ~/Desktop/Podcast Exports, the one place certain to
+        // sit on the boot volume. When that volume is nearly full Media
+        // Encoder does not report running out of room: it stops writing and
+        // idles, which reads as a slow export rather than a dead one. The
+        // episode's own 02_Exports is the better default anyway — it puts the
+        // draft beside the OMF, so it travels and is archived with the
+        // episode instead of accumulating on a desktop.
+        var mp4Folder = null;
+        var chosen = up_firstDraftDestinationOverride();
+        if (chosen) {
+            mp4Folder = up_firstDraftEnsureFolder(chosen);
+            if (!mp4Folder) {
+                return up_firstDraftResult(false,
+                    "The export destination set for this machine could not be " +
+                        "used: " + chosen + "\nIs the drive connected?", __log);
+            }
+            __log.push("Export destination for this machine: " + chosen);
+        } else {
+            var projectFile = new File(app.project.path);
+            if (projectFile.parent && projectFile.parent.parent) {
+                mp4Folder = up_firstDraftEnsureFolder(
+                    projectFile.parent.parent.fsName + "/02_Exports");
+            }
+            if (!mp4Folder) {
+                mp4Folder = up_firstDraftEnsureFolder(
+                    Folder.desktop.fsName + "/Podcast Exports");
+            }
+        }
         if (!mp4Folder) {
             return up_firstDraftResult(false,
-                "Could not create MP4 output folder: " + MP4_OUTPUT_FOLDER, __log);
+                "Could not create a folder to export the MP4 into.", __log);
         }
         if (!new File(MP4_PRESET).exists) {
             return up_firstDraftResult(false,
