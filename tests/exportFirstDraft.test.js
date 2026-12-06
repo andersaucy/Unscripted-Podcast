@@ -9,6 +9,14 @@ var existing = {};
 var fileContents = {};
 var calls = { encode: null, encodeResult: "ame-job-123", launch: 0, save: 0 };
 
+// Three AME versions are installed and the draft preset sits in two of them,
+// neither of which is the 26.0 folder the export used to be pinned to.
+var AME_ROOT = "/Documents/Adobe/Adobe Media Encoder";
+var AME_VERSIONS = ["25.0", "26.0", "27.0"];
+var DRAFT_PRESET = AME_ROOT + "/27.0/Presets/Draft-Export.epr";
+existing[AME_ROOT + "/25.0/Presets/Draft-Export.epr"] = true;
+existing[DRAFT_PRESET] = true;
+
 function MockFolder(folderPath) {
     this.fsName = String(folderPath);
     this.exists = true;
@@ -17,11 +25,21 @@ function MockFolder(folderPath) {
 MockFolder.desktop = { fsName: "/Desktop" };
 MockFolder.myDocuments = { fsName: "/Documents" };
 MockFolder.prototype.create = function () { this.exists = true; return true; };
+MockFolder.prototype.getFiles = function () {
+    if (this.fsName !== AME_ROOT) { return []; }
+    var versions = [];
+    for (var i = 0; i < AME_VERSIONS.length; i++) {
+        versions.push({
+            name: AME_VERSIONS[i],
+            fsName: AME_ROOT + "/" + AME_VERSIONS[i]
+        });
+    }
+    return versions;
+};
 
 function MockFile(filePath) {
     this.fsName = String(filePath);
-    this.exists = !!existing[this.fsName] || /Draft-Export\.epr$/.test(this.fsName) ||
-        /\.prproj$/.test(this.fsName);
+    this.exists = !!existing[this.fsName] || /\.prproj$/.test(this.fsName);
     this.parent = /\.prproj$/.test(this.fsName) ?
         { fsName: "/Episode/00_Projects", parent: { fsName: "/Episode" } } : null;
 }
@@ -65,10 +83,11 @@ var context = {
 vm.createContext(context);
 vm.runInContext(fs.readFileSync(path.join(__dirname, "../host/exportFirstDraft.jsx"), "utf8"), context);
 
-var prepared = JSON.parse(context.up_prepareFirstDraftExport());
+// OMF stays on Premiere's native exporter and never touches AME.
+var prepared = JSON.parse(context.up_prepareFirstDraftOMFExport());
 assert.strictEqual(prepared.ok, true, prepared.message + "\n" + prepared.log);
 assert.strictEqual(calls.save, 1, "project should be saved before export");
-assert.strictEqual(calls.encode, null, "MP4 must wait until native OMF verification");
+assert.strictEqual(calls.launch, 0, "the OMF job must not start AME");
 assert.strictEqual(prepared.omfTitle, "351 LowRes_v1");
 assert.strictEqual(prepared.omfFolder, "/Episode/02_Exports/Podcast351_Audio");
 assert.strictEqual(prepared.omfFileName, "351 LowRes_v1 audio.omf");
@@ -79,34 +98,40 @@ existing[prepared.omfPath] = true;
 existing["/Episode/02_Exports/Podcast351_Audio/351 LowRes_v1 audioLog.txt"] = true;
 fileContents["/Episode/02_Exports/Podcast351_Audio/351 LowRes_v1 audioLog.txt"] =
     "OMF Export Log\nErrors: None\n";
-var finalized = JSON.parse(context.up_finalizeFirstDraftExport());
+var finalized = JSON.parse(context.up_finalizeFirstDraftOMFExport());
 assert.strictEqual(finalized.ok, true, finalized.message + "\n" + finalized.log);
-assert.strictEqual(calls.launch, 1, "AME launch should be requested after OMF verification");
-assert.strictEqual(calls.encode, null, "queue must wait for AME initialization");
-var queued = JSON.parse(context.up_queueFirstDraftMP4());
-assert.strictEqual(queued.ok, true, queued.message + "\n" + queued.log);
-assert(calls.encode, "MP4 should queue after native OMF verification");
-assert.strictEqual(calls.encode[0], sequence);
-assert.strictEqual(calls.encode[1], "/Desktop/Podcast Exports/351 LowRes_v1.mp4");
-assert.strictEqual(calls.encode[2], "/Documents/Adobe/Adobe Media Encoder/26.0/Presets/Draft-Export.epr");
+assert.strictEqual(calls.encode, null, "the OMF job must not queue an MP4");
 
-calls.encode = null;
-prepared = JSON.parse(context.up_prepareFirstDraftExport());
+// An OMF whose log reports truncated source media is rejected.
+prepared = JSON.parse(context.up_prepareFirstDraftOMFExport());
 existing[prepared.omfPath] = true;
 var rejectedLogPath = prepared.omfPath.replace(/\.omf$/, "Log.txt");
 existing[rejectedLogPath] = true;
 fileContents[rejectedLogPath] =
     "Error: Insufficient Source Media\nSample Index 10 exceeds 9\n";
-var rejected = JSON.parse(context.up_finalizeFirstDraftExport());
+var rejected = JSON.parse(context.up_finalizeFirstDraftOMFExport());
 assert.strictEqual(rejected.ok, false);
 assert.strictEqual(calls.encode, null, "bad OMF must not queue the MP4");
 
-prepared = JSON.parse(context.up_prepareFirstDraftExport());
-existing[prepared.omfPath] = true;
+// The draft MP4 is a separate job: prepare launches AME, queue hands off.
+var mp4Prepared = JSON.parse(context.up_prepareFirstDraftMP4Export());
+assert.strictEqual(mp4Prepared.ok, true, mp4Prepared.message + "\n" + mp4Prepared.log);
+assert.strictEqual(calls.launch, 1, "preparing the MP4 should request an AME launch");
+assert.strictEqual(calls.encode, null, "queue must wait for AME initialization");
+assert.strictEqual(mp4Prepared.mp4Path, "/Desktop/Podcast Exports/351 LowRes_v1.mp4");
+
+var queued = JSON.parse(context.up_queueFirstDraftMP4());
+assert.strictEqual(queued.ok, true, queued.message + "\n" + queued.log);
+assert(calls.encode, "MP4 should queue once AME is running");
+assert.strictEqual(calls.encode[0], sequence);
+assert.strictEqual(calls.encode[1], "/Desktop/Podcast Exports/351 LowRes_v1.mp4");
+assert.strictEqual(calls.encode[2], DRAFT_PRESET);
+
+// AME can refuse the job while it is still starting up; the prepared state
+// has to survive so the panel can retry instead of re-exporting.
 calls.encode = null;
 calls.encodeResult = 0;
-finalized = JSON.parse(context.up_finalizeFirstDraftExport());
-assert.strictEqual(finalized.ok, true);
+JSON.parse(context.up_prepareFirstDraftMP4Export());
 var notReady = JSON.parse(context.up_queueFirstDraftMP4());
 assert.strictEqual(notReady.ok, false);
 assert(/not ready/.test(notReady.message));
@@ -114,9 +139,24 @@ calls.encodeResult = "ame-job-after-retry";
 queued = JSON.parse(context.up_queueFirstDraftMP4());
 assert.strictEqual(queued.ok, true, "prepared state should survive a failed queue attempt");
 
+// A machine with no draft preset in any AME version fails before queueing.
+delete existing[AME_ROOT + "/25.0/Presets/Draft-Export.epr"];
+delete existing[DRAFT_PRESET];
+var noPreset = JSON.parse(context.up_prepareFirstDraftMP4Export());
+assert.strictEqual(noPreset.ok, false);
+assert(/preset not found/i.test(noPreset.message), noPreset.message);
+existing[DRAFT_PRESET] = true;
+
 context.app.project.save = function () { calls.save++; return 1; };
-prepared = JSON.parse(context.up_prepareFirstDraftExport());
+prepared = JSON.parse(context.up_prepareFirstDraftOMFExport());
 assert.strictEqual(prepared.ok, true);
 assert(/WARNING: Premiere returned project save status 1/.test(prepared.log));
+
+// A cached panel build still calls the former combined entry points.
+assert.strictEqual(
+    JSON.parse(context.up_prepareFirstDraftExport()).omfFolder,
+    "/Episode/02_Exports/Podcast351_Audio"
+);
+assert.strictEqual(JSON.parse(context.up_exportFirstDraft()).ok, true);
 
 console.log("First draft native OMF + MP4 queue tests passed.");

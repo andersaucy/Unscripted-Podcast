@@ -311,8 +311,13 @@ for (var lowerTrack = 3; lowerTrack < audioTracks.numTracks; lowerTrack++) {
     ));
 }
 
+// Finishing TALK a second time recognizes the V1-V8 layout it already built
+// instead of duplicating cameras or reinserting the Zencastr MOV.
 var rerun = JSON.parse(context.up_finalizeTalkMulticam());
 assert.strictEqual(rerun.ok, true, rerun.message);
-assert(rerun.message.indexOf("organized") !== -1);
+assert(rerun.log.indexOf("CAM2 already on V6.") !== -1, rerun.log);
+assert.strictEqual(videoTracks[0].clips.numItems, 1);
+assert.strictEqual(videoTracks[1].clips.numItems, 1);
+assert.strictEqual(videoTracks[5].clips.numItems, 1);
 
 console.log("Multicam setup tests passed.");
