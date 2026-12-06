@@ -25,11 +25,51 @@ done
 
 MANIFEST="$EPDIR/00_Projects/relink-manifest.json"
 MAP="$HOME/.prbridge/relink-map.json"
+# The manifest records absolute paths, written on whichever Mac cut the
+# proxies. The other Mac has a different account name and may keep Dropbox
+# under ~/Library/CloudStorage, so every path is re-rooted at this machine's
+# Dropbox before it is used.
+DROPBOX=""
+for c in "$HOME/Dropbox" "$HOME/Library/CloudStorage/Dropbox"; do
+  [[ -d "$c/Podcast-Edit" ]] && { DROPBOX="$c"; break; }
+done
+export RELINK_DROPBOX="$DROPBOX"
 BRIDGE="$HOME/.prbridge/pr.py"
 MINFREE_GB="${PROXY_MINFREE_GB:-40}"
 
 [[ -f "$MANIFEST" ]] || { echo "no manifest at $MANIFEST" >&2; exit 1; }
 log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*"; }
+
+# Re-root every path once, here, so nothing downstream has to know that the
+# manifest was written somewhere else. A path that already resolves is left
+# exactly as it is, so this is a no-op on the Mac that cut the proxies.
+LOCAL_MANIFEST="$(mktemp -t relink-manifest)"
+trap 'rm -f "$LOCAL_MANIFEST"' EXIT
+python3 - "$MANIFEST" "$LOCAL_MANIFEST" <<'PY'
+import json, os, re, sys
+
+src, dst = sys.argv[1:3]
+root = os.environ.get("RELINK_DROPBOX") or ""
+m = json.load(open(src))
+
+# Matches either Dropbox layout under any account name.
+PREFIX = re.compile(r"^/Users/[^/]+/(?:Library/CloudStorage/)?Dropbox/")
+
+def localize(p):
+    if not p or not root or os.path.exists(p):
+        return p
+    # Reached only when the recorded path is absent, so prefer the re-rooted
+    # one even if it is absent too: a missing-file message naming this Mac is
+    # diagnosable, one naming the other Mac's account is not.
+    return PREFIX.sub(root.rstrip("/") + "/", p)
+
+for f in m["files"]:
+    for key in ("proxy", "original"):
+        if key in f:
+            f[key] = localize(f[key])
+json.dump(m, open(dst, "w"))
+PY
+MANIFEST="$LOCAL_MANIFEST"
 
 # Only the masters need fetching, and only when going that way. A Dropbox
 # placeholder reads as 0 bytes, and Premiere reports a relink to one as offline

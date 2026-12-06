@@ -35,6 +35,7 @@ import xml.etree.ElementTree as ET
 
 OFFLINE_FILE_NOT_FOUND = b"5"
 MOGRT_DIR = "Motion Graphics Template Media"
+SHARED_DIR = "_Shared-Graphics"
 MEDIA_BLOCK = re.compile(rb"<Media [^>]*?>.*?</Media>", re.S)
 ABSOLUTE_PATH_ELEMENT = re.compile(
     rb"(<(?:ActualMediaFilePath|FilePath)>)([^<]*)(</)"
@@ -120,6 +121,68 @@ def repoint_mogrt(block, project_dir, report):
     return block
 
 
+def shared_graphics_dir(project_dir):
+    """The shared graphics folder, as this machine sees it.
+
+    An episode project sits two levels inside the edit root, but the Post Haste
+    template lives in Application Support, so fall back to locating Dropbox by
+    its contents. Dropbox is at ~/Dropbox on one Mac and under
+    ~/Library/CloudStorage on the other.
+    """
+    candidates = [posixpath.normpath(posixpath.join(project_dir, "..", "..", SHARED_DIR))]
+    home = os.path.expanduser("~")
+    for root in (f"{home}/Dropbox", f"{home}/Library/CloudStorage/Dropbox"):
+        candidates.append(f"{root}/Podcast-Edit/{SHARED_DIR}")
+    for candidate in candidates:
+        if os.path.isdir(candidate):
+            return candidate
+    return None
+
+
+def shared_index(shared_dir):
+    """Basename -> path, keeping only names that occur once.
+
+    Repointing is driven by filename alone, so a name that appears twice in the
+    tree could be sent to the wrong one of them. Those are left for a human.
+    """
+    seen = {}
+    for folder, _, files in os.walk(shared_dir):
+        for name in files:
+            seen.setdefault(name, []).append(os.path.join(folder, name))
+    return {name: paths[0] for name, paths in seen.items() if len(paths) == 1}
+
+
+def repoint_shared(block, project_dir, index, report):
+    """Point a clip left on a vanished drive at the shared-graphics copy.
+
+    The template was built against an external drive that has since been
+    retired. Where the same file now lives in the shared folder, the clip can
+    be brought back online on both machines rather than merely silenced.
+    """
+    if not index:
+        return block
+    for path in absolute_paths(block):
+        if os.path.exists(path):
+            continue
+        local = index.get(posixpath.basename(path))
+        if not local or local == path:
+            continue
+        report.append((title_of(block), path, local))
+        old, new = path.encode("utf-8"), local.encode("utf-8")
+        block = ABSOLUTE_PATH_ELEMENT.sub(
+            lambda m: m.group(1) + new + m.group(3) if m.group(2) == old else m.group(0),
+            block,
+        )
+        # The relative hint still walks out to the retired drive, which would
+        # leave Premiere a second wrong place to look.
+        relative = posixpath.relpath(local, project_dir).encode("utf-8")
+        block = RELATIVE_PATH_ELEMENT.sub(
+            lambda m: m.group(1) + relative + m.group(3), block
+        )
+        break
+    return block
+
+
 def climbs(path):
     """How many directories a relative path walks up before descending."""
     count = 0
@@ -163,11 +226,31 @@ def repair_relative(block, project_dir, report):
     return patched
 
 
-def mark_offline(block, marked, already, unmarkable, restored):
+def findable(block, project_dir):
+    """Whether Premiere can reach this clip's file by either route it records.
+
+    Premiere tries the absolute path first and falls back to the relative one.
+    Judging on the absolute path alone was safe only while this ran on the
+    machine that seeded the project; once the other laptop has opened and saved
+    it, every absolute path names that laptop's account, and marking on that
+    basis would take the whole episode's footage offline.
+    """
+    if any(os.path.exists(p) for p in absolute_paths(block)):
+        return True
+    for match in RELATIVE_PATH_ELEMENT.finditer(block):
+        relative = decode(match.group(2))
+        if not relative or posixpath.isabs(relative):
+            continue
+        if os.path.exists(posixpath.normpath(posixpath.join(project_dir, relative))):
+            return True
+    return False
+
+
+def mark_offline(block, project_dir, marked, already, unmarkable, restored):
     paths = absolute_paths(block)
     if not paths:
         return block
-    if any(os.path.exists(p) for p in paths):
+    if findable(block, project_dir):
         # A file that was missing when the project was seeded can come back:
         # the two template graphics live on a drive that is sometimes plugged
         # in. Premiere keeps showing a clip as offline until something clears
@@ -195,11 +278,16 @@ def mark_offline(block, marked, already, unmarkable, restored):
 
 def process(payload, project_dir):
     repointed, rehinted, marked, already, unmarkable, restored = [], [], [], [], [], []
+    shared = shared_graphics_dir(project_dir)
+    index = shared_index(shared) if shared else {}
 
     def patch(match):
         block = repoint_mogrt(match.group(0), project_dir, repointed)
+        # Before the offline pass, so a clip whose file has reappeared in the
+        # shared folder is brought back rather than marked missing.
+        block = repoint_shared(block, project_dir, index, repointed)
         block = repair_relative(block, project_dir, rehinted)
-        return mark_offline(block, marked, already, unmarkable, restored)
+        return mark_offline(block, project_dir, marked, already, unmarkable, restored)
 
     patched = MEDIA_BLOCK.sub(patch, payload)
     return patched, repointed, rehinted, marked, already, unmarkable, restored

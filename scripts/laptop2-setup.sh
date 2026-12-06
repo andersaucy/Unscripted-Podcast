@@ -19,7 +19,14 @@ REPO_URL="https://github.com/andersaucy/Unscripted-Podcast.git"
 REPO_DIR="$HOME/Desktop/_Scripts/Unscripted-Podcast"
 EXTENSIONS_DIR="$HOME/Library/Application Support/Adobe/CEP/extensions"
 EXTENSION_NAME="Unscripted-Podcast"
-EDIT_ROOT="$HOME/Dropbox/Podcast-Edit"
+# Dropbox sits at ~/Dropbox on an older install and ~/Library/CloudStorage/Dropbox
+# on a newer one; both are in use here. Find it by its contents so neither Mac
+# needs a hand-made symlink.
+DROPBOX=""
+for candidate in "$HOME/Dropbox" "$HOME/Library/CloudStorage/Dropbox"; do
+    if [ -d "$candidate/Podcast-Edit" ]; then DROPBOX="$candidate"; break; fi
+done
+EDIT_ROOT="${DROPBOX:-$HOME/Dropbox}/Podcast-Edit"
 SHARED_GRAPHICS="$EDIT_ROOT/_Shared-Graphics"
 EPISODE="${1:-}"
 
@@ -37,10 +44,11 @@ step() { printf '\n%s\n' "$*"; }
 
 step "Account and paths"
 
-if [ ! -d "$HOME/Dropbox" ]; then
-    bad "No ~/Dropbox on this Mac. Sign in to Dropbox first; nothing below will work."
+if [ -z "$DROPBOX" ]; then
+    bad "No Podcast-Edit under ~/Dropbox or ~/Library/CloudStorage/Dropbox."
+    bad "Sign in to Dropbox and let it sync; nothing below will work."
 else
-    ok "Dropbox folder: $HOME/Dropbox"
+    ok "Dropbox folder: $DROPBOX"
 fi
 
 # Premiere stores an absolute path for the shared graphics and falls back to a
@@ -48,9 +56,10 @@ fi
 # the absolute path is still what it tries first, so a different account name
 # means every graphic resolves on the slow path or not at all.
 if [ "$HOME" != "/Users/anderputer" ]; then
-    warn "Home is $HOME, not /Users/anderputer. Projects were written against the"
-    warn "latter, so graphics will resolve by relative path instead. Report this"
-    warn "back so the absolute paths can be rewritten once."
+    warn "Home is $HOME, not /Users/anderputer, which the projects were written"
+    warn "against. Graphics resolve by their relative path instead, and the relink"
+    warn "re-roots the manifest onto this Mac, so both work — but if any clip shows"
+    warn "as offline that it should not, this is the first thing to suspect."
 else
     ok "Home folder matches the path recorded in the projects"
 fi
@@ -250,15 +259,24 @@ done
 # they are an order of magnitude larger than the proxies and only the machine
 # doing the final export needs them.
 if [ -n "${EPISODE:-}" ] && [ -f "$EPISODE/00_Projects/relink-manifest.json" ]; then
-    masters_here="$(python3 - "$EPISODE/00_Projects/relink-manifest.json" <<'PY' 2>/dev/null || echo "?"
-import json, os, sys
+    masters_here="$(DROPBOX="$DROPBOX" python3 - "$EPISODE/00_Projects/relink-manifest.json" <<'PY' 2>/dev/null || echo "?"
+import json, os, re, sys
+
+# Same re-rooting podcast-relink does: the manifest records the account name of
+# whichever Mac cut the proxies, so a literal check would report 0/8 here.
+PREFIX = re.compile(r"^/Users/[^/]+/(?:Library/CloudStorage/)?Dropbox/")
+root = os.environ.get("DROPBOX", "").rstrip("/")
+
+def here(p):
+    return p if os.path.exists(p) or not root else PREFIX.sub(root + "/", p)
+
 m = json.load(open(sys.argv[1]))
+proxies = [f for f in m["files"] if f["kind"] == "proxy"]
 have = sum(
-    1 for f in m["files"]
-    if f["kind"] == "proxy" and os.path.exists(f["original"]) and os.stat(f["original"]).st_blocks
+    1 for f in proxies
+    if os.path.exists(here(f["original"])) and os.stat(here(f["original"])).st_blocks
 )
-total = sum(1 for f in m["files"] if f["kind"] == "proxy")
-print(f"{have}/{total}")
+print(f"{have}/{len(proxies)}")
 PY
 )"
     case "$masters_here" in

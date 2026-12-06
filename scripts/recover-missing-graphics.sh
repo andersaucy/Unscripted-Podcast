@@ -14,7 +14,19 @@
 
 set -euo pipefail
 
-EDIT_ROOT="$HOME/Dropbox/Podcast-Edit"
+# Dropbox is at ~/Dropbox on an older install and ~/Library/CloudStorage/Dropbox
+# on a newer one. Both are in use across the two Macs, so look for the content
+# rather than requiring a hand-made symlink to normalise the location.
+dropbox_root() {
+    local c
+    for c in "$HOME/Dropbox" "$HOME/Library/CloudStorage/Dropbox"; do
+        [ -d "$c/Podcast-Edit" ] && { printf '%s' "$c"; return 0; }
+    done
+    return 1
+}
+
+DROPBOX="$(dropbox_root || true)"
+EDIT_ROOT="${DROPBOX:-$HOME/Dropbox}/Podcast-Edit"
 SHARED="$EDIT_ROOT/_Shared-Graphics"
 TEMPLATE_DIR="${PROXY_TEMPLATE:-$HOME/Library/Application Support/Digital Rebellion/Post Haste/Templates/UNSCRIPTED.pht/Files}/00_Projects"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -43,8 +55,12 @@ say() { printf '%s\n' "$*"; }
 # save. Copying the files in is unaffected by that, so only the project rewrite
 # below is gated on this. Match on the executable path rather than a process
 # name, which is versioned and truncated.
+#
+# Counted rather than tested with `grep -q`: under `set -o pipefail` the early
+# exit of `-q` kills `ps` with SIGPIPE, the pipeline reports 141, and the guard
+# reads as "not running" however many copies of Premiere are open.
 premiere_running=0
-if ps -Ao comm= | grep -q "/Adobe Premiere Pro"; then
+if [ "$(ps -Ao comm= | grep -c '/Adobe Premiere Pro' || true)" -gt 0 ]; then
     premiere_running=1
 fi
 
