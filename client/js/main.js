@@ -372,6 +372,21 @@
         return helper;
     }
 
+    var OMF_HELPER_ERROR_FILE = "/tmp/unscripted-omf-error.txt";
+
+    // CEP drops every osascript stderr chunk after the first, which is only
+    // the "script:offset:offset:" prefix, so the helper also writes its
+    // failure reason here.
+    function readOMFHelperErrorFile() {
+        try {
+            var read = window.cep.fs.readFile(OMF_HELPER_ERROR_FILE);
+            if (read && read.err === 0 && read.data) {
+                return String(read.data).replace(/\s+/g, " ").trim();
+            }
+        } catch (e) {}
+        return "";
+    }
+
     function launchFirstDraftOMFHelper(prepared) {
         if (!window.cep || !window.cep.process ||
                 typeof window.cep.process.createProcess !== "function") {
@@ -379,13 +394,17 @@
         }
         var extensionPath = cs.getSystemPath(SystemPath.EXTENSION);
         var scriptPath = extensionPath + "/client/scripts/exportFirstDraftOMF.applescript";
+        try {
+            window.cep.fs.deleteFile(OMF_HELPER_ERROR_FILE);
+        } catch (e) {}
         var launched = window.cep.process.createProcess(
             "/usr/bin/osascript",
             scriptPath,
             prepared.omfTitle,
             prepared.omfFolder,
             prepared.omfFileName,
-            prepared.omfPath
+            prepared.omfPath,
+            OMF_HELPER_ERROR_FILE
         );
         if (!launched || launched.err !== 0 || !launched.data) {
             return { ok: false, message: "Could not start Premiere's native OMF export." };
@@ -463,7 +482,11 @@
 
     function helperErrorDetail(stderr, fallback) {
         var detail = String(stderr || "").replace(/\s+/g, " ").trim();
-        if (!detail || /\.applescript:\s*$/.test(detail)) {
+        // osascript prefixes its message with the script path and the character
+        // range of the failing statement. On its own that prefix tells the
+        // editor nothing, so drop it and keep only the message.
+        detail = detail.replace(/^\S*\.applescript:(\d+:\d+:)?\s*/, "").trim();
+        if (!detail) {
             return fallback;
         }
         return detail;
@@ -473,7 +496,14 @@
         var currentAttempt = attempt || 0;
         if (!helperIsRunning(helper.pid)) {
             window.setTimeout(function () {
-                if (helper.stderr) {
+                var reportedError = readOMFHelperErrorFile();
+                if (reportedError) {
+                    callback({
+                        ok: false,
+                        message: "Native OMF export failed: " + reportedError,
+                        log: ""
+                    });
+                } else if (helper.stderr) {
                     callback({
                         ok: false,
                         message: "Native OMF export failed: " +
