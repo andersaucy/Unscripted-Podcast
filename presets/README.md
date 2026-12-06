@@ -22,10 +22,24 @@ version that contains the preset:
 | File | Used by | Notes |
 | --- | --- | --- |
 | `Draft-Export.epr` | First Draft Export (MP4) | 960×540 H.264, VBR 1-pass, 1.25 Mbps target / 2.5 Mbps max, AAC 48 kHz 96 kbps |
+| `YouTube-1080.epr` | Render Unscripted (final MP4) | 1080p H.264, 16 Mbps target. About 7 GB for a one-hour episode |
+| `Mp3-Export.epr` | Render Unscripted (optional audio) | MP3 alongside the final MP4 |
 | `LowRes-CBR_1.epr` | — | Earlier low-res CBR preset, kept for reference |
 
 If the MP4 export reports a missing preset, copy `Draft-Export.epr` into the
 Presets folder of whichever Media Encoder version is installed.
+
+`host/renderUnscripted.jsx` differs from the draft export: rather than scanning
+for the highest installed version, it hardcodes
+
+```
+~/Documents/Adobe/Adobe Media Encoder/26.0/Presets
+```
+
+so the final export fails with "Preset 1 not found" on a machine where 26.0 is
+absent, even when a newer Media Encoder is installed and working. The path is
+to the preset file rather than to the application, so which version actually
+runs the encode does not matter — only that the 26.0 folder still exists.
 
 ## Premiere audio channel presets
 
