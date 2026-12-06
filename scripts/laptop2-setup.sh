@@ -201,6 +201,75 @@ else
     bad "Missing $SHARED_GRAPHICS; the project's titles and bumpers will be offline"
 fi
 
+# ------------------------------------------------------------------ relink ---
+
+step "Full-resolution relink"
+
+# Editing runs on proxies, but the masters sit at the same absolute path in
+# Dropbox on both Macs, so whichever machine has them downloaded can do the
+# final export. That only needs the relink tool and the scripting bridge it
+# drives, so both are installed here rather than living on one laptop.
+bridge_link="$EXTENSIONS_DIR/com.imake.prbridge"
+bridge_src="$REPO_DIR/scripts/pipeline/prbridge"
+if [ ! -d "$bridge_src" ]; then
+    warn "No bridge in the repo; the scripted relink will not be available"
+elif [ -L "$bridge_link" ] && [ "$(readlink "$bridge_link")" = "$bridge_src" ]; then
+    ok "Scripting bridge is linked into Premiere"
+elif [ -e "$bridge_link" ]; then
+    ok "A scripting bridge is already installed; left untouched"
+else
+    ln -s "$bridge_src" "$bridge_link" && did "Linked the scripting bridge into Premiere"
+fi
+
+mkdir -p "$HOME/.prbridge"
+for helper in "$REPO_DIR/scripts/pipeline/prbridge-runtime/"*; do
+    [ -f "$helper" ] || continue
+    name="$(basename "$helper")"
+    if cmp -s "$helper" "$HOME/.prbridge/$name"; then
+        ok "$name up to date"
+    else
+        cp "$helper" "$HOME/.prbridge/$name" && did "Installed $name into ~/.prbridge"
+    fi
+done
+chmod +x "$HOME/.prbridge/pr.py" 2>/dev/null || true
+
+mkdir -p "$HOME/bin"
+for tool in podcast-relink podcast-portable-project; do
+    src="$REPO_DIR/scripts/pipeline/$tool"
+    [ -f "$src" ] || continue
+    if [ -L "$HOME/bin/$tool" ] && [ "$(readlink "$HOME/bin/$tool")" = "$src" ]; then
+        ok "$tool available in ~/bin"
+    elif [ -e "$HOME/bin/$tool" ]; then
+        ok "$tool already present in ~/bin; left untouched"
+    else
+        ln -s "$src" "$HOME/bin/$tool" && did "Linked $tool into ~/bin"
+    fi
+done
+
+# The masters are the one thing Dropbox is not asked to keep downloaded, since
+# they are an order of magnitude larger than the proxies and only the machine
+# doing the final export needs them.
+if [ -n "${EPISODE:-}" ] && [ -f "$EPISODE/00_Projects/relink-manifest.json" ]; then
+    masters_here="$(python3 - "$EPISODE/00_Projects/relink-manifest.json" <<'PY' 2>/dev/null || echo "?"
+import json, os, sys
+m = json.load(open(sys.argv[1]))
+have = sum(
+    1 for f in m["files"]
+    if f["kind"] == "proxy" and os.path.exists(f["original"]) and os.stat(f["original"]).st_blocks
+)
+total = sum(1 for f in m["files"] if f["kind"] == "proxy")
+print(f"{have}/{total}")
+PY
+)"
+    case "$masters_here" in
+        0/*) say "  note  Masters not downloaded here ($masters_here). Fine unless this Mac" ;;
+        */*) ok "Masters on local disk: $masters_here — this Mac can do the final export" ;;
+    esac
+    case "$masters_here" in
+        0/*) say "        does the final full-resolution export." ;;
+    esac
+fi
+
 # -------------------------------------------------------------- permission ---
 
 step "Permissions and optional tools"

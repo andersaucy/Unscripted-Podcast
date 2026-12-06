@@ -1,0 +1,147 @@
+#!/bin/bash
+# Swap an episode's project between proxies and full-res masters, in place.
+#   podcast-relink <episode-dir> [--to-originals|--to-proxies] [--dry-run]
+#
+# Run this on laptop 1 after laptop 2 sends the edit back: --to-originals pulls
+# the masters down from Dropbox and repoints every clip at them, so the render
+# comes off full res. --to-proxies puts it back the way laptop 2 had it.
+#
+# Premiere must be running with that episode's project open, and the
+# com.imake.prbridge panel loaded.
+set -euo pipefail
+
+EPDIR="${1:?episode folder, e.g. ~/Podcast-Edit/\"Podcast 362 ...\"}"
+DIRECTION="to-originals"
+DRYRUN=0
+shift
+for arg in "$@"; do
+  case "$arg" in
+    --to-originals) DIRECTION="to-originals" ;;
+    --to-proxies)   DIRECTION="to-proxies" ;;
+    --dry-run)      DRYRUN=1 ;;
+    *) echo "unknown option: $arg" >&2; exit 2 ;;
+  esac
+done
+
+MANIFEST="$EPDIR/00_Projects/relink-manifest.json"
+MAP="$HOME/.prbridge/relink-map.json"
+BRIDGE="$HOME/.prbridge/pr.py"
+MINFREE_GB="${PROXY_MINFREE_GB:-40}"
+
+[[ -f "$MANIFEST" ]] || { echo "no manifest at $MANIFEST" >&2; exit 1; }
+log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*"; }
+
+# Only the masters need fetching, and only when going that way. A Dropbox
+# placeholder reads as 0 bytes, and Premiere reports a relink to one as offline
+# media rather than as an error, so this has to happen before the relink.
+if [[ "$DIRECTION" == "to-originals" ]]; then
+  missing=0
+  while IFS= read -r orig; do
+    [[ -n "$orig" ]] || continue
+    if [[ -s "$orig" ]] && ! xattr -p com.dropbox.placeholder "$orig" >/dev/null 2>&1; then
+      continue
+    fi
+    if [[ ! -e "$orig" ]]; then
+      log "MISSING  $(basename "$orig")"; missing=$((missing + 1)); continue
+    fi
+    free=$(df -g "$(dirname "$orig")" | awk 'NR==2{print $4}')
+    if [[ "$free" -lt "$MINFREE_GB" ]]; then
+      log "SKIP     $(basename "$orig") (online-only, ${free}G free, need ${MINFREE_GB}G)"
+      missing=$((missing + 1)); continue
+    fi
+    log "fetch    $(basename "$orig") (online-only in Dropbox)"
+    cat "$orig" >/dev/null 2>&1 || true
+    if ! [[ -s "$orig" ]] || xattr -p com.dropbox.placeholder "$orig" >/dev/null 2>&1; then
+      log "FAILED   $(basename "$orig") (still online-only)"; missing=$((missing + 1))
+    fi
+  done < <(python3 -c "
+import json,sys
+m = json.load(open(sys.argv[1]))
+for f in m['files']:
+    if f['kind'] == 'proxy':
+        print(f['original'])
+" "$MANIFEST")
+  if [[ "$missing" -gt 0 ]]; then
+    echo "$missing master(s) unavailable — relink aborted so the project is not left half-swapped." >&2
+    exit 1
+  fi
+fi
+
+# A master that changed size since the proxy was cut is a different file, and
+# relinking to it would silently desync the edit.
+EXPECTED="$(cd "$EPDIR/00_Projects" && ls *.prproj 2>/dev/null | head -1 || true)"
+[[ -n "$EXPECTED" ]] || { echo "no .prproj in $EPDIR/00_Projects" >&2; exit 1; }
+
+python3 - "$MANIFEST" "$MAP" "$DIRECTION" "$EXPECTED" <<'PY'
+import json, os, sys
+
+manifest_path, map_path, direction, expected = sys.argv[1:5]
+m = json.load(open(manifest_path))
+
+files, warnings = [], []
+for f in m["files"]:
+    if f["kind"] != "proxy":
+        continue
+    if direction == "to-originals":
+        src, dst = f["proxy"], f["original"]
+        recorded = f.get("originalSize")
+        actual = os.path.getsize(dst) if os.path.exists(dst) else None
+        if recorded and actual and recorded != actual:
+            warnings.append(f"{f['name']}: master is {actual} bytes, was {recorded} when the proxy was cut")
+    else:
+        src, dst = f["original"], f["proxy"]
+    files.append({"name": f["name"], "from": src, "to": dst})
+
+json.dump({"direction": direction, "expectedProject": expected, "files": files},
+          open(map_path, "w"), indent=2)
+for w in warnings:
+    print("WARNING: " + w, file=sys.stderr)
+PY
+
+COUNT=$(python3 -c "import json,sys;print(len(json.load(open(sys.argv[1]))['files']))" "$MAP")
+log "$DIRECTION: $COUNT clip(s) mapped"
+
+if [[ "$DRYRUN" == 1 ]]; then
+  python3 -c "
+import json,sys
+for f in json.load(open(sys.argv[1]))['files']:
+    print(f\"  {f['name']}\n      {f['from']}\n   -> {f['to']}\")
+" "$MAP"
+  exit 0
+fi
+
+RESP="$(mktemp)"
+python3 "$BRIDGE" run "{\"file\":\"$HOME/.prbridge/relink_apply.js\"}" 300 >"$RESP" || true
+python3 - "$RESP" <<'PY'
+import json, sys
+
+try:
+    resp = json.load(open(sys.argv[1]))
+except Exception:
+    print("no usable reply from Premiere — is the prbridge panel open?", file=sys.stderr)
+    sys.exit(2)
+
+r = resp.get("result") or {}
+if not resp.get("ok"):
+    print("bridge error: " + str(resp.get("error")), file=sys.stderr)
+    sys.exit(2)
+if r.get("error"):
+    print(r["error"], file=sys.stderr)
+    sys.exit(1)
+
+for f in r.get("applied", []):
+    print(f"  relinked  {f['name']}")
+for f in r.get("skipped", []):
+    print(f"  skipped   {f['name']}  ({f['reason']})")
+for f in r.get("failed", []):
+    print(f"  FAILED    {f['name']}  still at {f.get('stillAt')}  {f.get('error') or ''}")
+
+print(f"{len(r.get('applied', []))} relinked, "
+      f"{len(r.get('skipped', []))} skipped, "
+      f"{len(r.get('failed', []))} failed"
+      f"{'' if r.get('saved') else ' (PROJECT NOT SAVED)'}")
+sys.exit(1 if r.get("failed") else 0)
+PY
+status=$?
+rm -f "$RESP"
+exit $status
