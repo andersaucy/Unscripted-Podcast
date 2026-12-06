@@ -243,7 +243,7 @@ done
 chmod +x "$HOME/.prbridge/pr.py" 2>/dev/null || true
 
 mkdir -p "$HOME/bin"
-for tool in podcast-relink podcast-portable-project podcast-archive; do
+for tool in podcast-relink podcast-portable-project podcast-archive podcast-deliver; do
     src="$REPO_DIR/scripts/pipeline/$tool"
     [ -f "$src" ] || continue
     if [ -L "$HOME/bin/$tool" ] && [ "$(readlink "$HOME/bin/$tool")" = "$src" ]; then

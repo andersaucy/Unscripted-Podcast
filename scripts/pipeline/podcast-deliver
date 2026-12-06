@@ -1,0 +1,275 @@
+#!/usr/bin/env python3
+"""Send an episode's finished exports to everywhere they need to go.
+
+A draft goes to at least two places that are not the episode folder: the
+client's Dropbox folder, and a drive kept for finished files. Doing that by
+hand has already gone wrong once -- an OMF package was copied to the client
+folder while the source machine's disk was full, and seventeen files arrived
+with the right names, the right folder structure and no contents at all. A
+zero-byte deliverable looks exactly like a real one in Finder.
+
+So this copies rather than re-encodes, because encoding twice doubles the
+render for no gain, and it verifies every file by checksum on arrival. It
+refuses to send a source that is empty or that Dropbox has evicted, and it
+replaces a destination file that is empty or does not match.
+
+A destination that is not mounted is not an error. The drive for finished
+files is usually unplugged; this delivers to what is there, says what it
+skipped, and a later run with the drive attached catches up.
+
+Destinations come from --to, and from ~/.unscripted-delivery-destinations if
+it exists, one path per line. That file stays out of Dropbox on purpose: it
+names local drives, and the other machine does not have them.
+
+Usage:
+  podcast-deliver 362 --dry-run
+  podcast-deliver 362 --to "/Volumes/Seagate/Podcast 362"
+  podcast-deliver 362 --check        # re-read every delivered file
+"""
+
+import argparse
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+CHUNK = 8 * 1024 * 1024
+SKIP_NAMES = {".DS_Store", "Icon\r", "Icon"}
+DESTINATIONS_FILE = "~/.unscripted-delivery-destinations"
+
+
+def dropbox_root():
+    home = os.path.expanduser("~")
+    for candidate in (f"{home}/Dropbox", f"{home}/Library/CloudStorage/Dropbox"):
+        if os.path.isdir(os.path.join(candidate, "Podcast-Edit")):
+            return candidate
+    sys.exit("No Podcast-Edit under ~/Dropbox or ~/Library/CloudStorage/Dropbox.")
+
+
+def human(n):
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            return f"{n:.1f}{unit}" if unit != "B" else f"{n}B"
+        n /= 1024
+
+
+def free_bytes(path):
+    while path and not os.path.isdir(path):
+        path = os.path.dirname(path)
+    stat = os.statvfs(path or "/")
+    return stat.f_bavail * stat.f_frsize
+
+
+def is_placeholder(path):
+    """Whether Dropbox has evicted this file to online-only.
+
+    Reading one of these does not return zeros, it fails outright, so a
+    placeholder has to be refused before the copy rather than detected after.
+    """
+    try:
+        return b"com.dropbox.placeholder" in subprocess.run(
+            ["xattr", path], capture_output=True
+        ).stdout
+    except OSError:
+        return False
+
+
+def find_exports(root, number):
+    """The episode's 02_Exports folder, which is what gets delivered."""
+    edit_root = os.path.join(root, "Podcast-Edit")
+    for entry in sorted(os.listdir(edit_root)):
+        if re.search(rf"\b{number}\b", entry) and os.path.isdir(
+            os.path.join(edit_root, entry)
+        ):
+            exports = os.path.join(edit_root, entry, "02_Exports")
+            if not os.path.isdir(exports):
+                sys.exit(f"No 02_Exports in {entry}")
+            return exports
+    sys.exit(f"No episode {number} under {edit_root}")
+
+
+def collect(exports):
+    """Every deliverable, as (relative path, absolute path, size)."""
+    found = []
+    for folder, dirs, files in os.walk(exports):
+        dirs[:] = [d for d in dirs if d not in SKIP_NAMES]
+        for name in sorted(files):
+            if name in SKIP_NAMES or name.startswith("._"):
+                continue
+            path = os.path.join(folder, name)
+            found.append(
+                (os.path.relpath(path, exports), path, os.path.getsize(path))
+            )
+    return sorted(found)
+
+
+def digest(path):
+    h = hashlib.blake2b(digest_size=16)
+    with open(path, "rb") as fh:
+        while True:
+            block = fh.read(CHUNK)
+            if not block:
+                break
+            h.update(block)
+    return h.hexdigest()
+
+
+def copy_verified(src, dst):
+    """Copy, hashing the source as it is read, then re-read the copy to check."""
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    partial = dst + ".partial"
+    h = hashlib.blake2b(digest_size=16)
+    with open(src, "rb") as fin, open(partial, "wb") as fout:
+        while True:
+            block = fin.read(CHUNK)
+            if not block:
+                break
+            h.update(block)
+            fout.write(block)
+    shutil.copystat(src, partial)
+    if digest(partial) != h.hexdigest():
+        os.remove(partial)
+        return None
+    os.replace(partial, dst)
+    return h.hexdigest()
+
+
+def configured_destinations():
+    path = os.path.expanduser(DESTINATIONS_FILE)
+    if not os.path.isfile(path):
+        return []
+    out = []
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if line and not line.startswith("#"):
+                out.append(os.path.expanduser(line))
+    return out
+
+
+def reachable(destination):
+    """Whether we could write here, without creating anything yet.
+
+    A destination under /Volumes whose drive is absent must read as "not
+    plugged in" rather than being created as a folder on the boot disk, which
+    is how you end up with a fake drive full of real files.
+    """
+    if destination.startswith("/Volumes/"):
+        parts = destination.split("/")
+        if len(parts) > 2 and not os.path.ismount("/Volumes/" + parts[2]):
+            return False
+    existing = destination
+    while existing and not os.path.exists(existing):
+        existing = os.path.dirname(existing)
+    return bool(existing) and os.access(existing, os.W_OK)
+
+
+def deliver(exports, items, destination, check, dry_run):
+    sent = skipped = repaired = 0
+    needed = 0
+    for relative, src, size in items:
+        dst = os.path.join(destination, relative)
+        if os.path.exists(dst):
+            if is_placeholder(dst):
+                # Delivered already, and Dropbox has since evicted it here to
+                # save room. Its local size reads zero on this account, which
+                # must not be read as an empty file: re-sending would push the
+                # whole package up again over a copy that is already correct,
+                # and would pull this disk down by that much to do it.
+                if check:
+                    print(f"    cannot check  {relative} — online-only here")
+                skipped += 1
+                continue
+            same = os.path.getsize(dst) == size
+            if same and not check:
+                skipped += 1
+                continue
+            if same and check and digest(dst) == digest(src):
+                skipped += 1
+                continue
+            # A destination that exists but does not match is the failure this
+            # tool was written for: same name, same structure, no contents.
+            repaired += 1
+        needed += size
+        if dry_run:
+            print(f"    would send    {relative}  ({human(size)})")
+            sent += 1
+            continue
+        if copy_verified(src, dst) is None:
+            print(f"    FAILED        {relative} — copy did not verify", file=sys.stderr)
+            return None
+        print(f"    sent          {relative}  ({human(size)})")
+        sent += 1
+    return sent, skipped, repaired, needed
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("number", help="episode number, e.g. 362")
+    parser.add_argument("--to", action="append", default=[],
+                        help="a destination folder; repeatable")
+    parser.add_argument("--check", action="store_true",
+                        help="re-read delivered files and repair any that differ")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="report what would be sent and change nothing")
+    args = parser.parse_args()
+
+    exports = find_exports(dropbox_root(), args.number)
+    items = collect(exports)
+    if not items:
+        sys.exit(f"Nothing to deliver: {exports} is empty.")
+
+    # An empty or evicted source is the one thing that must never be sent: it
+    # overwrites a good copy at the far end with nothing, and it looks right.
+    bad = [r for r, p, s in items if s == 0 or is_placeholder(p)]
+    if bad:
+        print("Refusing to deliver — these are empty or not downloaded:",
+              file=sys.stderr)
+        for relative in bad:
+            print(f"  {relative}", file=sys.stderr)
+        sys.exit("Fix the source first; delivering these would overwrite good "
+                 "copies with nothing.")
+
+    total = sum(s for _, _, s in items)
+    print(f"{os.path.basename(os.path.dirname(exports))}: "
+          f"{len(items)} file(s), {human(total)}")
+
+    destinations = args.to + configured_destinations()
+    if not destinations:
+        sys.exit(f"No destinations. Pass --to, or list them in {DESTINATIONS_FILE}.")
+
+    delivered = unreachable = 0
+    for destination in destinations:
+        print(f"\n  {destination}")
+        if not reachable(destination):
+            print("    not available — drive not plugged in, skipped for now")
+            unreachable += 1
+            continue
+        outcome = deliver(exports, items, destination, args.check, args.dry_run)
+        if outcome is None:
+            sys.exit("Delivery failed; nothing was left half-written.")
+        sent, skipped, repaired, needed = outcome
+        if not args.dry_run and needed > free_bytes(destination):
+            sys.exit(f"    not enough room: needs {human(needed)}")
+        bits = []
+        if sent:
+            bits.append(f"{sent} sent" + (f" ({repaired} replaced)" if repaired else ""))
+        if skipped:
+            bits.append(f"{skipped} already there")
+        print("    " + (", ".join(bits) if bits else "nothing to do"))
+        delivered += 1
+
+    print()
+    if args.dry_run:
+        print("Dry run — nothing was copied.")
+    if unreachable:
+        print(f"{unreachable} destination(s) not plugged in. Run this again with "
+              "them attached and they will catch up.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
