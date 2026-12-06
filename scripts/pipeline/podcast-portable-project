@@ -139,29 +139,55 @@ def shared_graphics_dir(project_dir):
     return None
 
 
-def shared_index(shared_dir):
+def episode_graphics_dir(project_dir):
+    """This episode's own graphics folder, if the project sits in an episode.
+
+    Art cut into a single episode belongs with it rather than in the shared
+    folder: podcast-archive copies the episode folder alone, so a still parked
+    in _Shared-Graphics would be absent from the archived episode.
+    """
+    candidate = posixpath.normpath(
+        posixpath.join(project_dir, "..", "01_Assets", "Graphics")
+    )
+    return candidate if os.path.isdir(candidate) else None
+
+
+def index_by_name(folder):
     """Basename -> path, keeping only names that occur once.
 
     Repointing is driven by filename alone, so a name that appears twice in the
     tree could be sent to the wrong one of them. Those are left for a human.
     """
     seen = {}
-    for folder, _, files in os.walk(shared_dir):
+    for parent, _, files in os.walk(folder):
         for name in files:
-            seen.setdefault(name, []).append(os.path.join(folder, name))
+            seen.setdefault(name, []).append(os.path.join(parent, name))
     return {name: paths[0] for name, paths in seen.items() if len(paths) == 1}
 
 
-def repoint_shared(block, project_dir, index, report):
-    """Point a clip left on a removable drive at the shared-graphics copy.
+def repoint_index(project_dir):
+    """Basename -> local path, over every durable home a clip may be rehomed to.
+
+    The episode's own folder is indexed last so it wins a name collision: where
+    both hold the name, the copy sitting in the episode is the one it means.
+    """
+    index = {}
+    for folder in (shared_graphics_dir(project_dir), episode_graphics_dir(project_dir)):
+        if folder:
+            index.update(index_by_name(folder))
+    return index
+
+
+def repoint_local(block, project_dir, index, report):
+    """Point a clip left on a removable drive at the copy on a durable disk.
 
     The template was built against an external drive that has since been
-    retired. Where the same file now lives in the shared folder, the clip can
-    be brought back online on both machines rather than merely silenced.
+    retired. Where the same file now lives in Dropbox, the clip can be brought
+    back online on both machines rather than merely silenced.
 
     A clip is moved when its path is on a removable volume, even if that volume
-    happens to be mounted right now: the shared folder is the durable home, and
-    leaving the project pointed at the drive only defers the breakage to
+    happens to be mounted right now: Dropbox is the durable home, and leaving
+    the project pointed at the drive only defers the breakage to
     whenever it is next unplugged. A clip that is simply unreachable here is
     moved too. Anything the project can already reach by a durable path is left
     alone, so this does not rewrite the file on every run.
@@ -284,16 +310,34 @@ def mark_offline(block, project_dir, marked, already, unmarkable, restored):
     return block[: anchor.start()] + element + block[anchor.start() :]
 
 
+def stranded_paths(payload, project_dir):
+    """Live clip paths on a removable drive that no durable copy can satisfy.
+
+    These are the files recovery has to fetch off the drive. A clip on the
+    drive whose name is already indexed needs no copying — it is repointed —
+    so listing those too would send the fetcher looking for files it has.
+    """
+    index = repoint_index(project_dir)
+    stranded = []
+    for match in MEDIA_BLOCK.finditer(payload):
+        for path in absolute_paths(match.group(0)):
+            if not path.startswith("/Volumes/"):
+                continue
+            if posixpath.basename(path) in index or path in stranded:
+                continue
+            stranded.append(path)
+    return stranded
+
+
 def process(payload, project_dir):
     repointed, rehinted, marked, already, unmarkable, restored = [], [], [], [], [], []
-    shared = shared_graphics_dir(project_dir)
-    index = shared_index(shared) if shared else {}
+    index = repoint_index(project_dir)
 
     def patch(match):
         block = repoint_mogrt(match.group(0), project_dir, repointed)
         # Before the offline pass, so a clip whose file has reappeared in the
         # shared folder is brought back rather than marked missing.
-        block = repoint_shared(block, project_dir, index, repointed)
+        block = repoint_local(block, project_dir, index, repointed)
         block = repair_relative(block, project_dir, rehinted)
         return mark_offline(block, project_dir, marked, already, unmarkable, restored)
 
@@ -310,10 +354,26 @@ def main():
     parser.add_argument(
         "--dry-run", action="store_true", help="report what would change only"
     )
+    parser.add_argument(
+        "--list-stranded",
+        action="store_true",
+        help="print clip paths on a removable drive with no copy on a durable disk",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="mark clips offline even if most of the project's media is missing",
+    )
     args = parser.parse_args()
 
     project_dir = os.path.dirname(os.path.abspath(args.project))
     payload = read_project(args.project)
+
+    if args.list_stranded:
+        for path in stranded_paths(payload, project_dir):
+            print(path)
+        return 0
+
     patched, repointed, rehinted, marked, already, unmarkable, restored = process(
         payload, project_dir
     )
@@ -334,6 +394,23 @@ def main():
     if patched == payload:
         print(f"{args.project}: already portable")
         return 1 if unmarkable else 0
+
+    # Marking most of an episode offline is never something the episode did to
+    # itself: it means this machine cannot see the media right now, because
+    # Dropbox is still syncing or has left the files as online-only
+    # placeholders. Writing that would bake a transient condition into the
+    # project and hand the other Mac an episode with its footage struck off.
+    total = len(MEDIA_BLOCK.findall(payload))
+    suspect = not args.force and len(marked) > 10 and len(marked) * 4 > total
+    if suspect:
+        complaint = (
+            f"{len(marked)} of {total} clips would be marked offline, which looks "
+            "like unsynced media rather than missing media. Check Dropbox has "
+            "finished syncing, then re-run; use --force if the media really is gone."
+        )
+        if not args.dry_run:
+            raise SystemExit(f"refusing to write: {complaint}")
+        print(f"  WOULD REFUSE     {complaint}", file=sys.stderr)
 
     # A malformed project fails silently as a freeze on open, so prove the
     # result still parses before putting it anywhere Premiere will find it.
