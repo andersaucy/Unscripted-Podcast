@@ -153,16 +153,24 @@ def shared_index(shared_dir):
 
 
 def repoint_shared(block, project_dir, index, report):
-    """Point a clip left on a vanished drive at the shared-graphics copy.
+    """Point a clip left on a removable drive at the shared-graphics copy.
 
     The template was built against an external drive that has since been
     retired. Where the same file now lives in the shared folder, the clip can
     be brought back online on both machines rather than merely silenced.
+
+    A clip is moved when its path is on a removable volume, even if that volume
+    happens to be mounted right now: the shared folder is the durable home, and
+    leaving the project pointed at the drive only defers the breakage to
+    whenever it is next unplugged. A clip that is simply unreachable here is
+    moved too. Anything the project can already reach by a durable path is left
+    alone, so this does not rewrite the file on every run.
     """
     if not index:
         return block
+    reachable = findable(block, project_dir)
     for path in absolute_paths(block):
-        if os.path.exists(path):
+        if not path.startswith("/Volumes/") and reachable:
             continue
         local = index.get(posixpath.basename(path))
         if not local or local == path:

@@ -166,7 +166,11 @@ while IFS= read -r project; do
     # and do not collect a backup apiece every time this is run. Match the
     # per-clip lines, which are indented; the closing summary names every
     # category including the ones with a count of zero.
-    if ! "$PORTABLE" --dry-run "$project" 2>&1 | grep -q '^  back online'; then
+    # A recovered file reaches a project one of two ways: the clip's offline
+    # flag is cleared, or a clip still pointed at the retired drive is moved to
+    # the shared copy. Only the first was checked, so an episode needing the
+    # second was silently skipped.
+    if ! "$PORTABLE" --dry-run "$project" 2>&1 | grep -qE '^  (back online|repointed)'; then
         continue
     fi
     cp -p "$project" "$BACKUPS/$(basename "$project").$(date +%Y%m%d-%H%M%S).bak"
