@@ -7,7 +7,8 @@ var vm = require("vm");
 
 var existing = {};
 var fileContents = {};
-var calls = { encode: null, encodeResult: "ame-job-123", launch: 0, save: 0 };
+var calls = { encode: null, encodeResult: "ame-job-123", launch: 0, save: 0,
+    slept: 0, onSleep: null };
 
 // Three AME versions are installed and the draft preset sits in two of them,
 // neither of which is the 26.0 folder the export used to be pinned to.
@@ -59,7 +60,10 @@ var context = {
     File: MockFile,
     Number: Number,
     String: String,
-    $: { getenv: function (name) { return name === "HOME" ? "/Home" : null; } },
+    $: {
+        getenv: function (name) { return name === "HOME" ? "/Home" : null; },
+        sleep: function (ms) { calls.slept += ms; if (calls.onSleep) { calls.onSleep(); } }
+    },
     up_escapeJSON: escapeJSON,
     app: {
         project: {
@@ -102,6 +106,34 @@ fileContents["/Episode/02_Exports/Podcast351_Audio/351 LowRes_v1 audioLog.txt"] 
 var finalized = JSON.parse(context.up_finalizeFirstDraftOMFExport());
 assert.strictEqual(finalized.ok, true, finalized.message + "\n" + finalized.log);
 assert.strictEqual(calls.encode, null, "the OMF job must not queue an MP4");
+
+// Premiere flushes its export log a moment after it finishes writing the OMF
+// container. Checking once meant the source-media check was skipped on every
+// successful export, so the finalize step waits for the log to appear.
+prepared = JSON.parse(context.up_prepareFirstDraftOMFExport());
+existing[prepared.omfPath] = true;
+var lateLogPath = prepared.omfPath.replace(/\.omf$/, "Log.txt");
+fileContents[lateLogPath] = "OMF Export Log\nErrors: None\n";
+calls.slept = 0;
+var remaining = 3;
+calls.onSleep = function () {
+    remaining -= 1;
+    if (remaining <= 0) { existing[lateLogPath] = true; }
+};
+var waitedForLog = JSON.parse(context.up_finalizeFirstDraftOMFExport());
+calls.onSleep = null;
+assert.strictEqual(waitedForLog.ok, true, waitedForLog.message + "\n" + waitedForLog.log);
+assert(calls.slept > 0, "finalize should wait for a log that is not there yet");
+
+// A log that never appears must not hang the panel forever.
+prepared = JSON.parse(context.up_prepareFirstDraftOMFExport());
+existing[prepared.omfPath] = true;
+calls.slept = 0;
+var neverLogged = JSON.parse(context.up_finalizeFirstDraftOMFExport());
+assert.strictEqual(neverLogged.ok, true,
+    "a missing log is not itself a failure: " + neverLogged.message);
+assert(calls.slept <= 15000, "the wait for the log has to be bounded");
+assert(calls.slept >= 15000, "the wait should actually run out before giving up");
 
 // An OMF whose log reports truncated source media is rejected.
 prepared = JSON.parse(context.up_prepareFirstDraftOMFExport());
