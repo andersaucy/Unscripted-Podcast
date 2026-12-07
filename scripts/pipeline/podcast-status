@@ -163,6 +163,23 @@ def plural(n, word):
     return f"{n} {word}{'' if n == 1 else 's'}"
 
 
+def thumbnails(path):
+    """Thumbnails are the last hand step, and the one done on the other
+    machine, so it is worth being able to read progress from here. The PSDs
+    are stamped from the Post Haste template; the JPGs are what gets
+    uploaded, and they only exist once someone has done the work."""
+    folder = os.path.join(path, "03_Thumbnail")
+    if not os.path.isdir(folder):
+        return "no 03_Thumbnail folder"
+    names = [name.lower() for name, _, _, _ in listing(folder)]
+    psd = sum(1 for name in names if name.endswith(".psd"))
+    jpg = sum(1 for name in names if name.endswith((".jpg", ".jpeg")))
+    if not psd and not jpg:
+        return "folder is empty"
+    exported = f"{plural(jpg, 'JPG')} exported" if jpg else "none exported yet"
+    return f"{plural(psd, 'PSD')}, {exported}"
+
+
 def render_line(before, after, seconds):
     """The one number remote desktop was being used to read."""
     was = {name: size for name, size, _, _ in before}
@@ -220,6 +237,8 @@ def report(number, episode, path):
         note = f", {empty} empty" if empty else ""
         total = sum(size for _, size, _, _ in delivered)
         print(f"  02_Exports {plural(len(delivered), 'file')}, {human(total)}{note}")
+
+    print(f"  thumbs     {thumbnails(path)}")
 
     client = os.path.join(root, CLIENT_SUBDIR)
     if os.path.isdir(client):
