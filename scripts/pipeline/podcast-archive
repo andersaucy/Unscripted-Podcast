@@ -26,6 +26,7 @@ Usage:
 
 import argparse
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -33,6 +34,7 @@ import subprocess
 import sys
 
 CHUNK = 8 * 1024 * 1024
+DESTINATIONS_FILE = "~/.unscripted-delivery-destinations"
 # Headroom left on the system disk when pulling an online-only master back
 # down. Premiere, Dropbox and the OS all need room to work; filling the disk
 # to the last byte wedges the machine rather than failing this script.
@@ -125,15 +127,80 @@ def archive_name(edit, raw, number, date):
     return f"{date}-PODCAST{number}-{guest}"
 
 
-def collect(edit, raw):
+def proxies_with_masters(edit):
+    """Proxy files whose master is still on disk, by real path.
+
+    Matching on filename was enough when the working copy of a file was the
+    same file: proxies that are only a copy still share a name with their
+    master. A transcoded proxy does not -- it is an .mov beside an .MXF -- so
+    both would be archived, and an archive holding two versions of every
+    camera is one someone has to guess their way through in two years. The
+    manifest is the only thing that pairs them. A proxy whose master has
+    gone is kept, because then it is the only copy left.
+    """
+    manifest = os.path.join(edit, "00_Projects", "relink-manifest.json")
+    try:
+        with open(manifest) as fh:
+            entries = json.load(fh).get("files", [])
+    except (OSError, ValueError):
+        return set()
+    return {
+        os.path.realpath(entry["proxy"])
+        for entry in entries
+        if entry.get("kind") == "proxy"
+        and entry.get("proxy")
+        and entry.get("original")
+        and os.path.exists(entry["original"])
+    }
+
+
+def delivered_omf(number):
+    """The OMF, from wherever delivery left it, as (source, rel) pairs.
+
+    The draft export creates 02_Exports/Podcast<n>_Audio, but the AppleScript
+    that writes the OMF has been putting it straight into the client's folder
+    and leaving that one empty. The archive is the only place that has to
+    hold the mix the audio collaborator actually worked from, so it is taken
+    from the delivery destinations rather than missed.
+    """
+    path = os.path.expanduser(DESTINATIONS_FILE)
+    if not os.path.isfile(path):
+        return []
+    folder_name = f"Podcast{number}_Audio"
+    with open(path) as fh:
+        for line in fh:
+            line = line.split("#", 1)[0].strip()
+            if not line:
+                continue
+            found = os.path.join(os.path.expanduser(line), folder_name)
+            if not os.path.isdir(found):
+                continue
+            items = []
+            for folder, dirs, files in os.walk(found):
+                dirs[:] = [d for d in dirs if not d.startswith(".")]
+                for name in sorted(files):
+                    if name in SKIP_NAMES or name.startswith("."):
+                        continue
+                    src = os.path.join(folder, name)
+                    rel = os.path.join(
+                        "02_Exports", folder_name, os.path.relpath(src, found)
+                    )
+                    items.append((src, rel))
+            if items:
+                return items
+    return []
+
+
+def collect(edit, raw, number=None):
     """Every file to archive, as (source, path relative to the archive folder).
 
     The masters are placed where the older archives keep them, in
-    01_Assets/Footage beside the project. A proxy of the same name is dropped
-    in favour of its master: the two differ only in quality, and the archive
-    is the place that should hold the better one.
+    01_Assets/Footage beside the project. A proxy is dropped in favour of its
+    master: the two differ only in quality, and the archive is the place that
+    should hold the better one.
     """
     items, seen = [], {}
+    skip_paths = proxies_with_masters(edit) if edit else set()
     if raw:
         for folder, dirs, files in os.walk(raw):
             dirs[:] = [d for d in dirs if d not in SKIP_DIRS and not d.startswith(".")]
@@ -153,8 +220,16 @@ def collect(edit, raw):
                     continue
                 if name in seen:
                     continue
-                rel = os.path.relpath(os.path.join(folder, name), edit)
-                items.append((os.path.join(folder, name), rel))
+                src = os.path.join(folder, name)
+                if os.path.realpath(src) in skip_paths:
+                    continue
+                rel = os.path.relpath(src, edit)
+                items.append((src, rel))
+                seen[name] = rel
+    if number and not any(
+        rel.startswith(f"02_Exports/Podcast{number}_Audio/") for _, rel in items
+    ):
+        items.extend(delivered_omf(number))
     return items
 
 
@@ -240,7 +315,7 @@ def main():
         print(f"  masters         {raw}")
     print()
 
-    items = collect(edit, raw)
+    items = collect(edit, raw, args.episode)
     to_copy, present, placeholders, needed, corrupt = [], 0, [], 0, []
     for src, rel in items:
         dst = os.path.join(dest_root, rel)
