@@ -25,6 +25,7 @@ Usage:
 """
 
 import argparse
+import gzip
 import hashlib
 import json
 import os
@@ -32,6 +33,7 @@ import re
 import shutil
 import subprocess
 import sys
+import xml.sax.saxutils as saxutils
 
 CHUNK = 8 * 1024 * 1024
 DESTINATIONS_FILE = "~/.unscripted-delivery-destinations"
@@ -127,8 +129,8 @@ def archive_name(edit, raw, number, date):
     return f"{date}-PODCAST{number}-{guest}"
 
 
-def proxies_with_masters(edit):
-    """Proxy files whose master is still on disk, by real path.
+def proxies_with_masters(edit, dest_root=None):
+    """Proxy files whose master is safe elsewhere, by real path.
 
     Matching on filename was enough when the working copy of a file was the
     same file: proxies that are only a copy still share a name with their
@@ -137,21 +139,28 @@ def proxies_with_masters(edit):
     camera is one someone has to guess their way through in two years. The
     manifest is the only thing that pairs them. A proxy whose master has
     gone is kept, because then it is the only copy left.
+
+    The drive counts as somewhere the master can be. Step 8 deletes the
+    masters from Dropbox once this archive verifies, so on any later run they
+    are absent from the folder but present here -- and reading only Dropbox
+    would conclude the proxy is now the last copy and start putting 8GB of
+    it on the drive beside the masters it was meant to replace.
     """
-    manifest = os.path.join(edit, "00_Projects", "relink-manifest.json")
-    try:
-        with open(manifest) as fh:
-            entries = json.load(fh).get("files", [])
-    except (OSError, ValueError):
-        return set()
-    return {
-        os.path.realpath(entry["proxy"])
-        for entry in entries
-        if entry.get("kind") == "proxy"
-        and entry.get("proxy")
-        and entry.get("original")
-        and os.path.exists(entry["original"])
-    }
+    entries = relink_entries(edit)
+    skip = set()
+    for entry in entries:
+        proxy, original = entry.get("proxy"), entry.get("original")
+        if entry.get("kind") != "proxy" or not proxy or not original:
+            continue
+        archived = (
+            dest_root
+            and os.path.exists(
+                os.path.join(dest_root, "01_Assets", "Footage", os.path.basename(original))
+            )
+        )
+        if os.path.exists(original) or archived:
+            skip.add(os.path.realpath(proxy))
+    return skip
 
 
 def delivered_omf(number):
@@ -191,7 +200,7 @@ def delivered_omf(number):
     return []
 
 
-def collect(edit, raw, number=None):
+def collect(edit, raw, number=None, dest_root=None):
     """Every file to archive, as (source, path relative to the archive folder).
 
     The masters are placed where the older archives keep them, in
@@ -200,7 +209,7 @@ def collect(edit, raw, number=None):
     should hold the better one.
     """
     items, seen = [], {}
-    skip_paths = proxies_with_masters(edit) if edit else set()
+    skip_paths = proxies_with_masters(edit, dest_root) if edit else set()
     if raw:
         for folder, dirs, files in os.walk(raw):
             dirs[:] = [d for d in dirs if d not in SKIP_DIRS and not d.startswith(".")]
@@ -269,6 +278,159 @@ def copy_verified(src, dst):
     return written
 
 
+PATH_TAGS = ("FilePath", "ActualMediaFilePath", "RelativePath")
+
+
+def existing_date(drive, show, number):
+    """The date already used for this episode on this drive, if any.
+
+    The date is otherwise inferred from file timestamps, which move: step 8
+    empties the masters folder, so a later run would read the edit side
+    instead and could land on a different day. That would quietly start a
+    second folder for an episode already archived, and the two would each
+    look complete. Matching what is on the drive comes first.
+    """
+    folder = os.path.join(drive, show)
+    try:
+        entries = sorted(os.listdir(folder))
+    except OSError:
+        return None
+    for entry in entries:
+        match = re.match(rf"(\d{{8}})-PODCAST{number}\b", entry)
+        if match and os.path.isdir(os.path.join(folder, entry)):
+            return match.group(1)
+    return None
+
+
+def relink_entries(*roots):
+    """The relink manifest, preferring the archived copy over the live one."""
+    for root in roots:
+        if not root:
+            continue
+        path = os.path.join(root, "00_Projects", "relink-manifest.json")
+        try:
+            with open(path) as fh:
+                return json.load(fh).get("files", [])
+        except (OSError, ValueError):
+            continue
+    return []
+
+
+def write_archive_project(dest_root, edit, items):
+    """Add a copy of the project whose media paths point at the drive.
+
+    The project Premiere saved refers to Dropbox, and step 8 of the gameplan
+    deletes the masters from Dropbox once this archive verifies. So the
+    project that lands here is one that opens with every camera offline, with
+    the media sitting beside it on the same drive and no way for Premiere to
+    know. The bytes are archived; the edit is not, until someone reconnects
+    fourteen files by hand.
+
+    This writes a second project next to the original with every path that
+    resolves to something in this archive redirected at its copy here. The
+    original is left alone: it is the exact thing Premiere wrote, and that is
+    worth keeping. Media not archived per-episode, principally the shared
+    graphics, is left pointing at Dropbox, where it still lives.
+    """
+    projects = os.path.join(dest_root, "00_Projects")
+    try:
+        found = [
+            name
+            for name in sorted(os.listdir(projects))
+            # The drive writes AppleDouble sidecars, and "._NAME.prproj" ends
+            # the same way the project does and sorts ahead of it.
+            if name.endswith(".prproj")
+            and not name.endswith(".ARCHIVE.prproj")
+            and not name.startswith(".")
+        ]
+    except OSError:
+        return None
+    if not found:
+        return None
+    source = os.path.join(projects, found[0])
+    out = os.path.join(projects, found[0][: -len(".prproj")] + ".ARCHIVE.prproj")
+
+    # Paths are recorded with the case Premiere saw at import, which is not
+    # always the case on disk -- the WAV masters are referenced as .wav. The
+    # filesystem does not care and neither can this lookup.
+    def key(path):
+        return os.path.normpath(path).casefold()
+
+    archived = {key(src): rel for src, rel in items}
+
+    # Run this after step 8 and the masters are no longer in Dropbox for
+    # collect() to find, even though they are on the drive. The manifest
+    # still pairs them, and it is archived, so it outlives the folder it
+    # describes. A project that was saved pointing at proxies is sent to the
+    # master instead: the proxy is deliberately not archived, so the choice
+    # is the master or nothing.
+    for entry in relink_entries(dest_root, edit):
+        original, proxy = entry.get("original"), entry.get("proxy")
+        if not original:
+            continue
+        landed = os.path.join("01_Assets", "Footage", os.path.basename(original))
+        if not os.path.exists(os.path.join(dest_root, landed)):
+            continue
+        archived.setdefault(key(original), landed)
+        if proxy:
+            archived.setdefault(key(proxy), landed)
+
+    # A RelativePath is relative to the folder the project was saved in.
+    was = os.path.join(edit, "00_Projects")
+    now = projects
+
+    try:
+        with gzip.open(source, "rb") as fh:
+            xml = fh.read().decode("utf-8")
+    except OSError:
+        return None
+
+    hits = [0]
+
+    def redirect(match):
+        tag, raw = match.group(1), match.group(2)
+        path = saxutils.unescape(raw)
+        relative = tag == "RelativePath"
+        absolute = os.path.join(was, path) if relative else path
+        rel = archived.get(os.path.normpath(absolute).casefold())
+        if rel is None:
+            return match.group(0)
+        landed = os.path.join(dest_root, rel)
+        hits[0] += 1
+        new = os.path.relpath(landed, now) if relative else landed
+        return f"<{tag}>{saxutils.escape(new)}</{tag}>"
+
+    pattern = re.compile(rf"<({'|'.join(PATH_TAGS)})>([^<]*)</\1>")
+    rewritten = pattern.sub(redirect, xml)
+
+    missing = sorted(
+        {
+            saxutils.unescape(value)
+            for tag, value in pattern.findall(rewritten)
+            if saxutils.unescape(value).startswith(dest_root)
+            and not os.path.exists(saxutils.unescape(value))
+        }
+    )
+    if missing:
+        print(f"  archive project NOT written: {len(missing)} redirected path(s) absent")
+        for path in missing[:3]:
+            print(f"      {path}")
+        return None
+
+    partial = out + ".partial"
+    # mtime=0 so re-running produces the same bytes and a drive check can
+    # tell a real change from a rewrite.
+    with gzip.GzipFile(partial, "wb", mtime=0) as fh:
+        fh.write(rewritten.encode("utf-8"))
+    with gzip.open(partial, "rb") as fh:
+        if fh.read().decode("utf-8") != rewritten:
+            os.remove(partial)
+            print("  archive project NOT written: it did not read back intact")
+            return None
+    os.replace(partial, out)
+    return os.path.basename(out), hits[0]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("episode", help="episode number, e.g. 362")
@@ -294,17 +456,32 @@ def main():
 
     root = dropbox_root()
     edit, raw = find_episode(root, args.episode)
-    date = args.date
+    date = args.date or existing_date(args.to, args.show, args.episode)
+    if date and not args.date:
+        print(f"note  no --date given; reusing {date} from the folder already on the drive.")
     if not date:
-        source = raw or edit
-        newest = min(
-            (os.stat(os.path.join(source, f)).st_birthtime for f in os.listdir(source)),
-            default=None,
-        )
+        # Prefer the masters: they are the camera files, so their dates are
+        # the shoot. Once step 8 has emptied that folder the edit side is all
+        # that is left, and it is close enough to name a folder by.
         import datetime
 
-        date = datetime.datetime.fromtimestamp(newest).strftime("%Y%m%d")
-        print(f"note  no --date given; using {date} from the files. Override if wrong.")
+        for source in (raw, edit):
+            if not source:
+                continue
+            oldest = min(
+                (
+                    os.stat(os.path.join(source, f)).st_birthtime
+                    for f in os.listdir(source)
+                    if not f.startswith(".")
+                ),
+                default=None,
+            )
+            if oldest is not None:
+                date = datetime.datetime.fromtimestamp(oldest).strftime("%Y%m%d")
+                print(f"note  no --date given; using {date} from the files. Override if wrong.")
+                break
+    if not date:
+        sys.exit("Could not work out a date for the folder name. Pass --date YYYYMMDD.")
 
     name = archive_name(edit, raw, args.episode, date)
     dest_root = os.path.join(args.to, args.show, name)
@@ -315,7 +492,7 @@ def main():
         print(f"  masters         {raw}")
     print()
 
-    items = collect(edit, raw, args.episode)
+    items = collect(edit, raw, args.episode, dest_root)
     to_copy, present, placeholders, needed, corrupt = [], 0, [], 0, []
     for src, rel in items:
         dst = os.path.join(dest_root, rel)
@@ -404,6 +581,13 @@ def main():
         f"\n{copied} copied, {present} already there, "
         f"{len(corrupt)} repaired, {failed} failed"
     )
+
+    if edit and not failed:
+        made = write_archive_project(dest_root, edit, items)
+        if made:
+            name, count = made
+            print(f"{name}: {count} media path(s) redirected at this drive")
+
     return 1 if failed else 0
 
 
