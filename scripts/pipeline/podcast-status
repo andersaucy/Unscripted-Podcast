@@ -92,7 +92,10 @@ def media_state(project_path):
     except OSError as exc:
         return f"unreadable ({exc.__class__.__name__})", None
     paths = re.findall(r"<ActualMediaFilePath>([^<]*)</ActualMediaFilePath>", text)
-    cameras = [p for p in paths if re.search(r"CAM\d", p, re.I)]
+    # A camera is listed once per media record, and a relink adds records
+    # rather than replacing them, so the raw count reports eight cameras as
+    # thirty-two. The distinct paths are the cameras.
+    cameras = sorted({p for p in paths if re.search(r"CAM\d", p, re.I)})
     if not cameras:
         return "no camera clips found", None
     masters = sum(1 for p in cameras if p.upper().endswith(".MXF"))
