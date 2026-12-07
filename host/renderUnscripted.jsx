@@ -16,7 +16,10 @@ function up_renderUnscripted() {
     // CONFIG
     // =========================
     var BIN_NAME = "ExportBin";
-    var OUTPUT_FOLDER = Folder.desktop.fsName + "/Podcast Exports";
+    // Resolved at run time from the open project, not fixed here — see
+    // resolveOutputFolder below. Kept as the last resort only.
+    var FALLBACK_OUTPUT_FOLDER = Folder.desktop.fsName + "/Podcast Exports";
+    var OUTPUT_FOLDER = null;
 
     // Main/default preset
     var PRESET_FOLDER = Folder.myDocuments.fsName +
@@ -47,6 +50,41 @@ function up_renderUnscripted() {
 
     function sanitizeName(name) {
         return name.replace(/[\/\\:\*\?"<>\|]/g, "_");
+    }
+
+    // The finals used to go to the Desktop unconditionally, which put them
+    // somewhere podcast-deliver does not look — it reads the episode's
+    // 02_Exports — so every delivery began with moving twelve gigabytes by
+    // hand. This order is the same one the draft export uses in
+    // exportFirstDraft.jsx, so a draft and its finals always land together.
+    function resolveOutputFolder(log) {
+        // Machine-local override, the same file the draft export reads. Called
+        // through a guard because the tests load task modules one at a time.
+        if (typeof up_firstDraftDestinationOverride === "function") {
+            var chosen = up_firstDraftDestinationOverride();
+            if (chosen && ensureFolder(chosen)) {
+                log.push("Export destination for this machine: " + chosen);
+                return chosen;
+            }
+            if (chosen) {
+                log.push("Destination " + chosen + " is set for this machine " +
+                    "but could not be used; falling back to the episode folder.");
+            }
+        }
+
+        var projectPath = null;
+        try { projectPath = app.project ? app.project.path : null; } catch (e) { projectPath = null; }
+        if (projectPath) {
+            var projectFile = new File(projectPath);
+            if (projectFile.parent && projectFile.parent.parent) {
+                var episodeExports = projectFile.parent.parent.fsName + "/02_Exports";
+                if (ensureFolder(episodeExports)) { return episodeExports; }
+            }
+        }
+
+        log.push("Could not resolve an episode folder from the project; " +
+            "exporting to " + FALLBACK_OUTPUT_FOLDER + " instead.");
+        return ensureFolder(FALLBACK_OUTPUT_FOLDER) ? FALLBACK_OUTPUT_FOLDER : null;
     }
 
     function buildOutputPath(seqName, suffix, ext) {
@@ -109,9 +147,12 @@ function up_renderUnscripted() {
             return up_result(false, "No open Premiere project.", __log);
         }
 
-        if (!ensureFolder(OUTPUT_FOLDER)) {
-            return up_result(false, "Could not create or access output folder:\n" + OUTPUT_FOLDER, __log);
+        OUTPUT_FOLDER = resolveOutputFolder(__log);
+        if (!OUTPUT_FOLDER) {
+            return up_result(false, "Could not create or access output folder:\n" +
+                FALLBACK_OUTPUT_FOLDER, __log);
         }
+        __log.push("Output folder: " + OUTPUT_FOLDER);
         if (!new File(PRESET_1).exists) {
             return up_result(false, "Preset 1 not found:\n" + PRESET_1, __log);
         }

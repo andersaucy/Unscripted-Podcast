@@ -1,0 +1,265 @@
+#!/usr/bin/env python3
+"""Say what the pipeline is doing right now, in a few hundred bytes of text.
+
+Watching a render over remote desktop costs roughly 2 GB an hour, because a
+screen share pays for pixels whether or not anything on screen changed. Almost
+everything worth knowing from that screen is a number: which media the project
+is pointing at, whether the encoder is still moving, how much disk is left.
+This prints those numbers, so a check-in from a metered connection costs about
+as much as a text message.
+
+It deliberately does not talk to Premiere. The saved project records the
+current media path for every clip, so the relink state can be read off disk
+with Premiere closed, mid-render, or on a machine where the panel never
+loaded. Asking Premiere would be more precise and far less reliable.
+
+Usage:
+  podcast-status                 # newest episode
+  podcast-status 362
+  podcast-status 362 --watch     # one line per interval until the render ends
+"""
+
+import argparse
+import filecmp
+import gzip
+import os
+import re
+import subprocess
+import sys
+import time
+
+# Where the panel's render task writes. Hardcoded there too; the override
+# exists so this keeps working if that ever moves.
+EXPORT_DIR = os.path.expanduser(
+    os.environ.get("PODCAST_EXPORT_DIR", "~/Desktop/Podcast Exports")
+)
+WATCH_STATE = os.path.expanduser("~/.config/podcast-watch")
+CLIENT_SUBDIR = "AU-CU-CU/Unscripted Podcast"
+
+
+def dropbox_root():
+    home = os.path.expanduser("~")
+    for candidate in (f"{home}/Dropbox", f"{home}/Library/CloudStorage/Dropbox"):
+        if os.path.isdir(os.path.join(candidate, "Podcast-Edit")):
+            return candidate
+    sys.exit("No Podcast-Edit under ~/Dropbox or ~/Library/CloudStorage/Dropbox.")
+
+
+def human(n):
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            return f"{n:.0f}{unit}" if unit == "B" else f"{n:.1f}{unit}"
+        n /= 1024
+
+
+def find_episode(root, number):
+    edit_root = os.path.join(root, "Podcast-Edit")
+    entries = []
+    for entry in sorted(os.listdir(edit_root)):
+        path = os.path.join(edit_root, entry)
+        if not os.path.isdir(path) or entry.startswith("_"):
+            continue
+        found = re.search(r"\b(\d{3})\b", entry)
+        if not found:
+            continue
+        if number and found.group(1) != str(number):
+            continue
+        entries.append((found.group(1), entry, path))
+    if not entries:
+        sys.exit(f"No episode {number or ''} under {edit_root}")
+    return max(entries)
+
+
+def is_placeholder(path):
+    try:
+        return b"com.dropbox.placeholder" in subprocess.run(
+            ["xattr", path], capture_output=True
+        ).stdout
+    except OSError:
+        return False
+
+
+def media_state(project_path):
+    """Which media the saved project points at, read without opening Premiere.
+
+    <Name> keeps the original clip name after a relink, so counting file
+    extensions across the whole project says nothing. ActualMediaFilePath is
+    the field that actually moves.
+    """
+    try:
+        with gzip.open(project_path, "rt", errors="ignore") as handle:
+            text = handle.read()
+    except OSError as exc:
+        return f"unreadable ({exc.__class__.__name__})", None
+    paths = re.findall(r"<ActualMediaFilePath>([^<]*)</ActualMediaFilePath>", text)
+    cameras = [p for p in paths if re.search(r"CAM\d", p, re.I)]
+    if not cameras:
+        return "no camera clips found", None
+    masters = sum(1 for p in cameras if p.upper().endswith(".MXF"))
+    total = len(cameras)
+    if masters == total:
+        return f"masters ({total}/{total} cameras on MXF)", True
+    if masters == 0:
+        return f"proxies ({total}/{total} cameras on proxy)", False
+    return f"MIXED — {masters} master, {total - masters} proxy", None
+
+
+def running(pattern):
+    return subprocess.run(["pgrep", "-f", pattern], capture_output=True).returncode == 0
+
+
+def listing(folder):
+    out = []
+    if not os.path.isdir(folder):
+        return out
+    for name in sorted(os.listdir(folder)):
+        path = os.path.join(folder, name)
+        if name.startswith(".") or not os.path.isfile(path):
+            continue
+        stat = os.stat(path)
+        out.append((name, stat.st_size, stat.st_mtime, stat.st_blocks == 0))
+    return out
+
+
+def free_gb(path="/"):
+    stat = os.statvfs(path)
+    return stat.f_bavail * stat.f_frsize / 1024 ** 3
+
+
+def tools_state():
+    """podcast-watch and podcast-proxies are copies, not links, because launchd
+    cannot execute anything inside the protected Desktop folder. A copy can
+    drift from the repo without anyone noticing, so say so here."""
+    here = os.path.dirname(os.path.realpath(__file__))
+    bin_dir = os.path.expanduser("~/bin")
+    drifted = []
+    for tool in ("podcast-proxies", "podcast-watch"):
+        repo_copy = os.path.join(here, tool)
+        installed = os.path.join(bin_dir, tool)
+        if not os.path.exists(repo_copy) or not os.path.exists(installed):
+            continue
+        if os.path.islink(installed):
+            drifted.append(f"{tool} is a symlink (launchd cannot run it)")
+        elif not filecmp.cmp(repo_copy, installed, shallow=False):
+            drifted.append(f"{tool} differs from repo")
+    return "; ".join(drifted) if drifted else "in sync with repo"
+
+
+def watch_state(number):
+    bits = []
+    if os.path.exists(os.path.join(WATCH_STATE, f"done-{number}")):
+        bits.append("proxies done")
+    blocked = [
+        n[8:] for n in os.listdir(WATCH_STATE) if n.startswith("blocked-")
+    ] if os.path.isdir(WATCH_STATE) else []
+    bits.append(f"BLOCKED: {', '.join(blocked)}" if blocked else "none blocked")
+    return ", ".join(bits)
+
+
+def plural(n, word):
+    return f"{n} {word}{'' if n == 1 else 's'}"
+
+
+def render_line(before, after, seconds):
+    """The one number remote desktop was being used to read."""
+    was = {name: size for name, size, _, _ in before}
+    # A job that started during the interval has no previous size, so treat an
+    # unseen file as having grown from nothing rather than ignoring it.
+    growing = [
+        (name, size, size - was.get(name, 0))
+        for name, size, _, _ in after
+        if size > was.get(name, 0)
+    ]
+    if not growing:
+        return None
+    name, size, delta = max(growing, key=lambda row: row[2])
+    return f"{name[:34]:<34} {human(size)}  +{human(delta / seconds)}/s"
+
+
+def report(number, episode, path):
+    root = dropbox_root()
+    projects = os.path.join(path, "00_Projects")
+    prproj = next(
+        (
+            os.path.join(projects, n)
+            for n in sorted(os.listdir(projects))
+            if n.endswith(".prproj")
+        ),
+        None,
+    ) if os.path.isdir(projects) else None
+
+    print(f"{episode}   {time.strftime('%d %b %H:%M')}")
+
+    if prproj:
+        state, _ = media_state(prproj)
+        saved = time.strftime("%H:%M", time.localtime(os.path.getmtime(prproj)))
+        print(f"  media      {state}, saved {saved}")
+    else:
+        print("  media      no .prproj found")
+
+    apps = []
+    if running("Adobe Premiere Pro"):
+        apps.append("Premiere")
+    if running("Adobe Media Encoder"):
+        apps.append("Encoder")
+    print(f"  apps       {', '.join(apps) if apps else 'none running'}")
+
+    exports = listing(EXPORT_DIR)
+    if exports:
+        total = sum(size for _, size, _, _ in exports)
+        print(f"  exports    {plural(len(exports), 'file')}, {human(total)} in {EXPORT_DIR}")
+    else:
+        print(f"  exports    nothing in {EXPORT_DIR}")
+
+    delivered = listing(os.path.join(path, "02_Exports"))
+    if delivered:
+        empty = sum(1 for _, size, _, _ in delivered if size == 0)
+        note = f", {empty} empty" if empty else ""
+        total = sum(size for _, size, _, _ in delivered)
+        print(f"  02_Exports {plural(len(delivered), 'file')}, {human(total)}{note}")
+
+    client = os.path.join(root, CLIENT_SUBDIR)
+    if os.path.isdir(client):
+        items = listing(client)
+        held = sum(1 for name, size, _, _ in items if size == 0 and is_placeholder(os.path.join(client, name)))
+        print(f"  client     {plural(len(items), 'file')}, {held} online-only")
+
+    print(f"  disk       {free_gb():.1f}GB free")
+    print(f"  watch      {watch_state(number)}")
+    print(f"  tools      {tools_state()}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("episode", nargs="?", help="episode number, e.g. 362")
+    parser.add_argument("--watch", action="store_true",
+                        help="follow the render, one line per interval")
+    parser.add_argument("--interval", type=int, default=30)
+    args = parser.parse_args()
+
+    number, episode, path = find_episode(dropbox_root(), args.episode)
+    report(number, episode, path)
+
+    if not args.watch:
+        return
+    print()
+    idle = 0
+    while idle < 3:
+        before = listing(EXPORT_DIR)
+        time.sleep(args.interval)
+        after = listing(EXPORT_DIR)
+        line = render_line(before, after, args.interval)
+        stamp = time.strftime("%H:%M:%S")
+        if line:
+            idle = 0
+            print(f"{stamp}  {line}  {free_gb():.0f}GB free")
+        else:
+            idle += 1
+            busy = running("Adobe Media Encoder")
+            print(f"{stamp}  no output growing"
+                  f"{' (encoder still open)' if busy else ''}")
+    print("render idle — nothing has grown for "
+          f"{3 * args.interval}s")
+
+
+main()

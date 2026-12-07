@@ -1,0 +1,376 @@
+#!/bin/bash
+# Make small edit proxies for one podcast episode folder.
+#   podcast-proxies <originals-episode-dir> <proxy-root>
+# Video files become <same name>.mov (H.264 720p, every audio track kept as AAC,
+# original frame rate and start timecode) so Premiere can relink to the originals.
+# WAVs and small extras are copied as-is. Finished files are moved into place
+# atomically, so Syncthing never picks up a half-written proxy.
+set -euo pipefail
+
+SRC="${1:?originals episode folder}"
+ROOT="${2:?proxy root folder}"
+log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*"; }
+
+# The media filenames are what the CEP panel reads to identify an episode, so
+# they decide the number, not the folder name. A folder typed "Podcast 262"
+# around PODCAST362 files would otherwise seed a project the panel resolves to
+# an episode it can then find no cameras for.
+SRCNAME="$(basename "$SRC")"
+folder_num="$(grep -oE '[0-9]{3}' <<<"$SRCNAME" | head -1 || true)"
+file_num="$(ls "$SRC" 2>/dev/null | grep -oiE 'PODCAST[-_ ]*[0-9]{3}' |
+            grep -oE '[0-9]{3}' | sort | uniq -c | sort -rn | awk 'NR==1{print $2}' || true)"
+NUM="${file_num:-$folder_num}"
+if [[ -n "$file_num" && -n "$folder_num" && "$file_num" != "$folder_num" ]]; then
+  log "NOTE: folder is named '$folder_num' but every media file says '$file_num'; using $file_num"
+fi
+SLUG="$(sed -E 's/[Pp]odcast[-_ ]*[0-9]{3}//; s/^[^A-Za-z0-9]+//; s/[^A-Za-z0-9]+$//' <<<"$SRCNAME")"
+EP="Podcast${NUM:+ $NUM}${SLUG:+ $SLUG}"
+EPISODE_DIR="$ROOT/$EP"
+# Laptop 2 runs the CEP panel against these proxies as if they were the
+# masters, so lay them out the way the panel expects to find an episode.
+OUT="$EPISODE_DIR/01_Assets/Footage"
+PROJECTS="$EPISODE_DIR/00_Projects"
+# Deliberately outside $ROOT: the root is a Dropbox folder, and a half-written
+# 2GB proxy sitting inside it would be uploaded and then replaced. Same APFS
+# volume, so the move into place is still atomic and the WAV clones still free.
+STAGE="${PODCAST_STAGE:-$HOME/.cache/podcast-proxies}/$EP"
+# Frame size matches the originals so the project relinks to them on Laptop 1
+# without any scale correction.
+VBITRATE="${PROXY_VBITRATE:-5M}"
+HEIGHT="${PROXY_HEIGHT:-1080}"
+MINFREE_GB="${PROXY_MINFREE_GB:-40}"
+TEMPLATE="${PROXY_TEMPLATE:-$HOME/Library/Application Support/Digital Rebellion/Post Haste/Templates/UNSCRIPTED.pht/Files}"
+# Resolved next to this script rather than off PATH, which launchd and cron
+# cannot be relied on to set the same way a login shell does.
+PORTABLE="$(cd "$(dirname "$0")" && pwd)/podcast-portable-project"
+
+mkdir -p "$OUT" "$PROJECTS" "$STAGE"
+
+# Every proxy records where its master lives, so relinking on laptop 1 is a
+# lookup rather than Premiere guessing by filename across a changed extension.
+MANIFEST_TMP="$(mktemp)"
+trap 'rm -f "$MANIFEST_TMP"' EXIT
+record() { printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" >>"$MANIFEST_TMP"; }
+
+probe() { ffprobe -v error "$@"; }
+# ffprobe repeats the stream list under a stream_group header on MXF, and pads
+# that second section with empty fields — so a naive read of the first line
+# comes back as "30000/1001," and poisons everything downstream. Take the first
+# value that is actually a value.
+probe1() { probe -of default=nw=1:nk=1 "$@" | grep -m1 -v '^$' || true; }
+
+# A proxy that drifts from its master by even one frame silently desyncs the
+# multicam, and the damage only shows up after the edit. Compare the two before
+# letting a proxy into the delivery folder.
+verify_proxy() {
+  local in="$1" out="$2" name problems=()
+  name="$(basename "$out")"
+
+  local ifps ofps itc otc idur odur iaud oaud
+  ifps=$(probe1 -select_streams v:0 -show_entries stream=r_frame_rate "$in")
+  ofps=$(probe1 -select_streams v:0 -show_entries stream=r_frame_rate "$out")
+  [[ "$ifps" == "$ofps" ]] || problems+=("frame rate $ifps -> $ofps")
+
+  itc=$(probe1 -show_entries format_tags=timecode:stream_tags=timecode "$in")
+  otc=$(probe1 -show_entries format_tags=timecode:stream_tags=timecode "$out")
+  [[ "$itc" == "$otc" ]] || problems+=("start timecode ${itc:-none} -> ${otc:-none}")
+
+  idur=$(probe1 -show_entries format=duration "$in")
+  odur=$(probe1 -show_entries format=duration "$out")
+  # one frame of slack: anything larger is real drift, not rounding
+  python3 - "$idur" "$odur" "$ifps" <<'PY' || problems+=("duration $idur -> $odur")
+import sys
+from fractions import Fraction
+a, b, fps = float(sys.argv[1]), float(sys.argv[2]), Fraction(sys.argv[3])
+sys.exit(0 if abs(a - b) <= 1 / float(fps) else 1)
+PY
+
+  # Not just how many audio streams, but how many channels in each: Premiere
+  # routes the timeline off that layout, so a proxy that merges 16 mono tracks
+  # into 8 stereo pairs relinks to scrambled audio rather than offline media.
+  iaud=$(probe -select_streams a -show_entries stream=channels -of csv=p=0 "$in" | grep '^[0-9]' | tr '\n' ' ')
+  oaud=$(probe -select_streams a -show_entries stream=channels -of csv=p=0 "$out" | grep '^[0-9]' | tr '\n' ' ')
+  [[ "$iaud" == "$oaud" ]] || problems+=("audio channel layout [${iaud% }] -> [${oaud% }]")
+
+  local irate orate
+  irate=$(probe1 -select_streams a:0 -show_entries stream=sample_rate "$in")
+  orate=$(probe1 -select_streams a:0 -show_entries stream=sample_rate "$out")
+  [[ "$irate" == "$orate" ]] || problems+=("sample rate $irate -> $orate")
+
+  if [[ ${#problems[@]} -gt 0 ]]; then
+    log "BAD PROXY $name:"
+    for p in "${problems[@]}"; do log "    $p"; done
+    return 1
+  fi
+}
+
+make_proxy() {
+  local in="$1" name base out tmp fps tc fo vf
+  name="$(basename "$in")"; base="${name%.*}"
+  out="$OUT/$base.mov"; tmp="$STAGE/$base.mov"
+  if [[ -s "$out" && ! "$in" -nt "$out" ]]; then
+    verify_proxy "$in" "$out" || { log "re-making $name"; rm -f "$out"; }
+    if [[ -s "$out" ]]; then
+      log "skip (done) $name"
+      record "$base.mov" "$out" "$in" proxy
+      return
+    fi
+  fi
+
+  fps=$(probe1 -select_streams v:0 -show_entries stream=r_frame_rate "$in")
+  fo=$(probe1 -select_streams v:0 -show_entries stream=field_order "$in")
+  tc=$(probe1 -show_entries format_tags=timecode:stream_tags=timecode "$in")
+  # min() so a source shorter than $HEIGHT is never upscaled: the Zencastr
+  # screen recording is 720p, and blowing it up to 1080 made the proxy larger
+  # and slower to transcode than the master it stands in for
+  vf="scale=-2:'min($HEIGHT,ih)':flags=bicubic,format=yuv420p"
+
+  # Same reasoning for bitrate: a source already below the proxy target gets
+  # re-encoded at its own rate rather than inflated up to $VBITRATE.
+  local srcrate vbr="$VBITRATE"
+  srcrate=$(probe1 -select_streams v:0 -show_entries stream=bit_rate "$in")
+  if [[ "$srcrate" =~ ^[0-9]+$ ]] && (( srcrate > 0 )); then
+    local target=0
+    case "$VBITRATE" in
+      *[Mm]) target=$(( ${VBITRATE%[Mm]} * 1000000 )) ;;
+      *[Kk]) target=$(( ${VBITRATE%[Kk]} * 1000 )) ;;
+      *[0-9]) target="$VBITRATE" ;;
+    esac
+    (( target > 0 && srcrate < target )) && vbr="$srcrate"
+  fi
+  [[ "$fo" =~ ^(tt|bb|tb|bt)$ ]] && vf="yadif=0:-1:0,$vf"
+
+  local gop; gop=$(python3 -c "from fractions import Fraction as F;print(max(1,round(F('$fps'))))")
+  log "proxy $name  (fps $fps, tc ${tc:-none}, field ${fo:-?})"
+  ffmpeg -hide_banner -loglevel error -stats -y -i "$in" \
+    -map 0:v:0 -map '0:a?' -map_metadata 0 \
+    -c:v h264_videotoolbox -b:v "$vbr" -maxrate "$vbr" -g "$gop" -profile:v high \
+    -vf "$vf" -fps_mode passthrough \
+    -c:a aac -b:a 128k \
+    ${tc:+-timecode "$tc"} \
+    -movflags +write_colr "$tmp"
+  verify_proxy "$in" "$tmp" || { rm -f "$tmp"; return 1; }
+  touch -r "$in" "$tmp"
+  mv -f "$tmp" "$out"
+  record "$base.mov" "$out" "$in" proxy
+}
+
+# A source that is already no bigger and no fatter than the proxy we would make
+# gains nothing from being transcoded, and transcoding it can actively lose: the
+# Zencastr screen recording is variable frame rate and reports its timebase
+# (90000/1) as its frame rate, which makes ffmpeg write an unplayable file and
+# fails verification every time. Copying the master is smaller, instant and
+# exact, so relinking it later is a no-op.
+already_proxy_sized() {
+  local in="$1" h rate target
+  h=$(probe1 -select_streams v:0 -show_entries stream=height "$in")
+  rate=$(probe1 -select_streams v:0 -show_entries stream=bit_rate "$in")
+  [[ "$h" =~ ^[0-9]+$ && "$rate" =~ ^[0-9]+$ ]] || return 1
+  case "$VBITRATE" in
+    *[Mm]) target=$(( ${VBITRATE%[Mm]} * 1000000 )) ;;
+    *[Kk]) target=$(( ${VBITRATE%[Kk]} * 1000 )) ;;
+    *[0-9]) target="$VBITRATE" ;;
+    *) return 1 ;;
+  esac
+  (( h <= HEIGHT && rate <= target ))
+}
+
+copy_as_is() {
+  local in="$1" out="$OUT/$(basename "$1")"
+  # byte-identical to the master, so relinking it later would gain nothing
+  record "$(basename "$in")" "$out" "$in" copy
+  [[ -s "$out" && ! "$in" -nt "$out" ]] && return
+  log "copy  $(basename "$in")"
+  # -c clones on APFS, so copying WAVs out of ~/Dropbox costs no extra disk space
+  cp -pc "$in" "$STAGE/" 2>/dev/null || cp -p "$in" "$STAGE/"
+  mv -f "$STAGE/$(basename "$in")" "$out"
+}
+
+# Dropbox evicts big files back to online-only whenever the disk gets tight, and
+# an evicted file reads as 0 bytes. Pull it back down rather than passing over it.
+# Returns 2 specifically when Dropbox keeps the file online-only after a read.
+# That is not a per-file problem to retry around: it means this Mac's Dropbox
+# cannot materialise content at all, and every other file will fail the same way.
+hydrate() {
+  local in="$1" name free
+  name="$(basename "$in")"
+  xattr -p com.dropbox.placeholder "$in" >/dev/null 2>&1 || return 0
+  free=$(df -g "$(dirname "$in")" | awk 'NR==2{print $4}')
+  if [[ "$free" -lt "$MINFREE_GB" ]]; then
+    log "SKIP  $name (online-only, ${free}G free, need ${MINFREE_GB}G)"; return 1
+  fi
+  log "fetch $name (online-only in Dropbox, downloading)"
+  cat "$in" >/dev/null 2>&1 || { log "SKIP  $name (Dropbox download failed)"; return 1; }
+  if xattr -p com.dropbox.placeholder "$in" >/dev/null 2>&1; then
+    log "SKIP  $name (still online-only after read)"; return 2
+  fi
+}
+
+shopt -s nullglob
+SKIPPED=()
+STUCK=0
+READY=()
+
+# Everything comes down before anything is encoded. Interleaving the two makes
+# both slower, and by a lot: on episode 362 the four short clips encoded at
+# 0.4x realtime while Dropbox was still pulling the remaining masters, then the
+# four long ones ran at 6.5x once it had finished. Same encoder, same settings,
+# sixteen times the throughput — re-measured afterwards on the same file to be
+# sure it was contention and not the footage.
+for f in "$SRC"/*; do
+  [[ -f "$f" ]] || continue
+  rc=0; hydrate "$f" || rc=$?
+  if [[ "$rc" -ne 0 || ! -s "$f" ]]; then
+    [[ "$rc" -eq 2 ]] && STUCK=$((STUCK + 1))
+    SKIPPED+=("$(basename "$f")"); continue
+  fi
+  READY+=("$f")
+done
+
+# Nothing came down at all, so Dropbox is not materialising content on this
+# Mac. Say so now rather than after an hour of ffmpeg that has nothing to read.
+if [[ ${#READY[@]} -eq 0 && "$STUCK" -gt 0 ]]; then
+  rmdir "$STAGE" 2>/dev/null || true
+  log "BLOCKED: all $STUCK file(s) stayed online-only after being read."
+  log "Dropbox on this Mac is not materialising content, so no amount of"
+  log "retrying will help. Make the folder available offline in the Dropbox"
+  log "app, then re-run. Nothing was written."
+  exit 2
+fi
+
+for f in ${READY[@]+"${READY[@]}"}; do
+  case "$(tr '[:upper:]' '[:lower:]' <<<"${f##*.}")" in
+    mxf|mov|mp4|m4v|mts)
+      if already_proxy_sized "$f"; then
+        copy_as_is "$f"
+      else
+        make_proxy "$f" || SKIPPED+=("$(basename "$f")")
+      fi
+      ;;
+    *) copy_as_is "$f" ;;
+  esac
+done
+rmdir "$STAGE" 2>/dev/null || true
+
+# Reached only when some files came down and some did not, since the
+# everything-stuck case already exited above. Whatever arrived has been
+# proxied; the rest is Dropbox refusing, which retrying will not change.
+if [[ "$STUCK" -gt 0 && "$STUCK" -eq ${#SKIPPED[@]} ]]; then
+  log "BLOCKED: $STUCK file(s) stayed online-only after being read."
+  log "Dropbox on this Mac is not materialising content, so no amount of"
+  log "retrying will help. Make the folder available offline in the Dropbox"
+  log "app, then re-run. The files that did come down are already proxied."
+  exit 2
+fi
+
+if [[ ${#SKIPPED[@]} -gt 0 ]]; then
+  log "INCOMPLETE: ${#SKIPPED[@]} file(s) have no proxy:"
+  for s in "${SKIPPED[@]}"; do log "    - $s"; done
+  log "Re-run once those are available; do not start editing this episode yet."
+  exit 1
+fi
+
+# Seed the project from the Post Haste template. The panel reads the episode
+# number out of the project's filename, so it has to carry PODCAST###.
+seed_project() {
+  local slug name
+  [[ -n "$NUM" ]] || { log "WARNING: no episode number in '$SRCNAME' or its files; project not seeded."; return; }
+
+  slug=$(sed -E 's/[^A-Za-z0-9]+/-/g; s/^-+|-+$//g' <<<"$SLUG" | tr '[:lower:]' '[:upper:]')
+  name="PODCAST${NUM}${slug:+-$slug}"
+
+  if compgen -G "$PROJECTS/*.prproj" >/dev/null; then
+    log "project already present in 00_Projects; leaving it alone"
+    return
+  fi
+  if [[ ! -f "$TEMPLATE/00_Projects/[template]_.prproj" ]]; then
+    log "WARNING: Post Haste template not found; project not seeded."
+    return
+  fi
+  cp "$TEMPLATE/00_Projects/[template]_.prproj" "$PROJECTS/$name.prproj"
+  cp "$TEMPLATE/00_Projects/PodcastClips.txt" "$PROJECTS/" 2>/dev/null || true
+  cp -R "$TEMPLATE/00_Projects/Motion Graphics Template Media" "$PROJECTS/" 2>/dev/null || true
+  mkdir -p "$EPISODE_DIR/02_Exports"
+  log "seeded $PROJECTS/$name.prproj"
+
+  # A straight copy of the template points its motion graphics at the Post
+  # Haste folder, which only this machine has, and carries two graphics that
+  # are on no surviving disk. Either one stops Premiere on a modal dialog that
+  # scripting cannot dismiss, stranding whichever machine opens the episode.
+  # Nothing but template graphics is in the project yet, so this cannot hide a
+  # real missing-footage problem.
+  if [[ -x "$PORTABLE" ]]; then
+    "$PORTABLE" --no-backup "$PROJECTS/$name.prproj" 2>&1 | while IFS= read -r line; do
+      log "$line"
+    done
+  else
+    log "WARNING: podcast-portable-project not found; $name.prproj may prompt for missing media on open."
+  fi
+}
+seed_project
+
+# Premiere writes auto-saves, preview renders and cache next to the project and
+# rewrites them constantly. Both machines would upload their own copies and
+# fight over them. Pre-create them so Premiere uses these rather than making
+# its own, and mark them so Dropbox leaves them alone. Only the project file
+# itself needs to make the return trip; the media never changes.
+mkdir -p "$EPISODE_DIR/01_Assets/Graphics"
+for d in "Adobe Premiere Pro Auto-Save" "Adobe Premiere Pro Preview Files" \
+         "Adobe Premiere Pro Audio Previews" "Adobe Premiere Pro Captured Audio" \
+         "Adobe Premiere Pro Captured Video"; do
+  mkdir -p "$PROJECTS/$d"
+  xattr -w com.dropbox.ignored 1 "$PROJECTS/$d" 2>/dev/null || true
+done
+
+# The manifest travels with the project, so when laptop 2 sends the edit back
+# laptop 1 knows exactly which master each clip belongs to — including the
+# masters' own properties, to catch a recut or re-export of the originals.
+write_manifest() {
+  python3 - "$MANIFEST_TMP" "$PROJECTS/relink-manifest.json" "$EP" "$SRC" <<'PY'
+import json, os, subprocess, sys
+
+tsv, dest, episode, src = sys.argv[1:5]
+
+
+def probe(path, *entries):
+    if not os.path.exists(path) or os.path.getsize(path) == 0:
+        return None
+    args = ["ffprobe", "-v", "error", "-of", "default=nw=1:nk=1"]
+    for e in entries:
+        args += e.split(" ")
+    out = subprocess.run(args + [path], capture_output=True, text=True).stdout
+    vals = [line for line in out.splitlines() if line.strip()]
+    return vals[0] if vals else None
+
+
+entries, seen = [], set()
+for line in open(tsv):
+    name, proxy, original, kind = line.rstrip("\n").split("\t")
+    if name in seen:
+        continue
+    seen.add(name)
+    entries.append({
+        "name": name,
+        "kind": kind,
+        "proxy": proxy,
+        "original": original,
+        # recorded off the master while it is still hydrated, so a later run can
+        # tell "Dropbox evicted it" apart from "somebody replaced it"
+        "originalSize": os.path.getsize(original) if os.path.exists(original) else None,
+        "frameRate": probe(original, "-select_streams v:0", "-show_entries stream=r_frame_rate"),
+        "startTimecode": probe(original, "-show_entries format_tags=timecode:stream_tags=timecode"),
+        "duration": probe(original, "-show_entries format=duration"),
+    })
+
+json.dump({
+    "episode": episode,
+    "originalsDir": src,
+    "generatedBy": "podcast-proxies",
+    "files": sorted(entries, key=lambda e: e["name"]),
+}, open(dest, "w"), indent=2)
+print(f"{len(entries)} files")
+PY
+}
+log "manifest: $(write_manifest) -> $PROJECTS/relink-manifest.json"
+
+log "done: $EPISODE_DIR ($(du -sh "$EPISODE_DIR" | cut -f1))"

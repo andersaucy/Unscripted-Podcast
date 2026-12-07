@@ -1,0 +1,125 @@
+#!/bin/bash
+# Watch Dropbox for new podcast episodes and proxy them for laptop 2.
+#
+# Run it with no arguments; launchd calls it on a timer. For each episode
+# folder in RAW FOOTAGE numbered at or above FLOOR that has no finished proxy
+# set yet, it waits for Dropbox to stop adding files, then runs podcast-proxies.
+#
+# It only ever runs ffmpeg. It never drives Premiere, so it is safe while you
+# are editing.
+set -euo pipefail
+
+RAW="${PODCAST_RAW:-$HOME/Dropbox/AU-CU-CU/RAW FOOTAGE}"
+# Dropbox, not Syncthing: the two machines sit on different continents, so
+# there is no LAN between them. With no forwarded port on either side Syncthing
+# could only reach a public relay, which moved 0 bytes in four of six sample
+# windows. Dropbox pulled 97GB onto this machine at 80MB/s the same morning.
+#
+# Podcast-Edit syncs both ways with laptop 2, so the episode folder laptop 1
+# builds here is the same one laptop 2 opens, at the same absolute path, and
+# the edited project comes back on its own for rendering.
+OUTROOT="${PODCAST_PROXY_ROOT:-$HOME/Dropbox/Podcast-Edit}"
+STATE="${PODCAST_WATCH_STATE:-$HOME/.config/podcast-watch}"
+LOCK="$STATE/lock"
+# Episodes below this were shot before the proxy pipeline existed; proxying
+# them is a deliberate ~87GB decision, not something a timer should start.
+FLOOR="${PODCAST_EPISODE_FLOOR:-362}"
+# Dropbox adds files to a shared folder over minutes. Only start once the file
+# list has stopped changing, or we proxy half an episode and call it done.
+STABLE_MINUTES="${PODCAST_STABLE_MINUTES:-10}"
+# A run that fails on something other than Dropbox usually fails the same way
+# every time, and the retry is not free: episode 362 re-transcoded the same
+# unusable file ten times over three and a half hours before a human stopped
+# it. Attempts are counted against the folder's fingerprint, so new footage
+# arriving resets the count, but repeating an identical failure gives up and
+# asks for help instead of burning the machine all afternoon.
+MAX_TRIES="${PODCAST_MAX_TRIES:-3}"
+
+# Resolved next to this script rather than off PATH, which launchd and cron
+# cannot be relied on to set the same way a login shell does.
+PROXYCMD="$(cd "$(dirname "$0")" && pwd)/podcast-proxies"
+[[ -x "$PROXYCMD" ]] || { echo "podcast-proxies not found next to $0" >&2; exit 1; }
+
+mkdir -p "$STATE"
+log() { printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"; }
+notify() { osascript -e "display notification \"$2\" with title \"$1\"" >/dev/null 2>&1 || true; }
+
+# A proxy run lasts hours; the timer must not start a second one on top of it.
+if [[ -s "$LOCK" ]] && kill -0 "$(cat "$LOCK")" 2>/dev/null; then
+  exit 0
+fi
+echo $$ >"$LOCK"
+trap 'rm -f "$LOCK"' EXIT
+
+# Read the number off the media, falling back to the folder name. A folder
+# mistyped as "Podcast 262" around PODCAST362 files would otherwise look like a
+# pre-pipeline episode and be skipped forever, silently.
+episode_number() {
+  local dir="$1" num
+  num="$(ls "$dir" 2>/dev/null | grep -oiE 'PODCAST[-_ ]*[0-9]{3}' |
+         grep -oE '[0-9]{3}' | sort | uniq -c | sort -rn | awk 'NR==1{print $2}' || true)"
+  [[ -n "$num" ]] || num="$(grep -oE '[0-9]{3}' <<<"$(basename "$dir")" | head -1 || true)"
+  printf '%s' "$num"
+}
+
+# Fingerprint = the set of names and sizes in the folder. Dropbox materialises
+# placeholders at 0 bytes first, so names alone are the signal that matters.
+fingerprint() { (cd "$1" && ls -la | shasum | cut -d' ' -f1); }
+
+shopt -s nullglob
+for dir in "$RAW"/*/; do
+  ep="$(basename "$dir")"
+  num="$(episode_number "$dir")" || continue
+  [[ -n "$num" && "$num" -ge "$FLOOR" ]] || continue
+  [[ -f "$STATE/done-$num" ]] && continue
+
+  fp="$(fingerprint "$dir")"
+  # A blocked episode is waiting on a human — Dropbox will not hand over the
+  # originals. Retrying every ten minutes just produces notification noise, so
+  # sit still until something about the folder actually changes.
+  if [[ -f "$STATE/blocked-$num" && "$fp" == "$(cat "$STATE/blocked-$num")" ]]; then
+    continue
+  fi
+  fpfile="$STATE/fp-$num"
+  prev=""; [[ -f "$fpfile" ]] && prev="$(cat "$fpfile")"
+  if [[ "$fp" != "$prev" ]]; then
+    printf '%s' "$fp" >"$fpfile"
+    log "$ep: still arriving from Dropbox (contents changed); waiting"
+    continue
+  fi
+  # unchanged since last poll, but was that long enough ago?
+  age_min=$(( ( $(date +%s) - $(stat -f %m "$fpfile") ) / 60 ))
+  if [[ "$age_min" -lt "$STABLE_MINUTES" ]]; then
+    log "$ep: unchanged for ${age_min}m, need ${STABLE_MINUTES}m"
+    continue
+  fi
+
+  log "$ep: stable, starting proxy run"
+  notify "Podcast $num" "Proxying for laptop 2 — started"
+  rc=0; "$PROXYCMD" "$dir" "$OUTROOT" || rc=$?
+  if [[ "$rc" -eq 0 ]]; then
+    date >"$STATE/done-$num"; rm -f "$STATE/blocked-$num" "$STATE/tries-$num"
+    log "$ep: proxies complete"
+    notify "Podcast $num" "Proxies ready for laptop 2"
+  elif [[ "$rc" -eq 2 ]]; then
+    printf '%s' "$fp" >"$STATE/blocked-$num"
+    log "$ep: blocked on Dropbox — holding until the folder changes"
+    notify "Podcast $num" "Blocked: Dropbox will not download the originals"
+  else
+    tries=0 triesfp=""
+    if [[ -f "$STATE/tries-$num" ]]; then
+      read -r tries triesfp <"$STATE/tries-$num" || true
+    fi
+    [[ "$triesfp" == "$fp" && "$tries" =~ ^[0-9]+$ ]] || tries=0
+    tries=$(( tries + 1 ))
+    printf '%s %s\n' "$tries" "$fp" >"$STATE/tries-$num"
+    if [[ "$tries" -ge "$MAX_TRIES" ]]; then
+      printf '%s' "$fp" >"$STATE/blocked-$num"
+      log "$ep: proxy run incomplete $tries times on unchanged contents — giving up until the folder changes"
+      notify "Podcast $num" "Proxy run failed $tries times — check the log"
+    else
+      log "$ep: proxy run incomplete (attempt $tries of $MAX_TRIES) — see above; will retry next poll"
+      notify "Podcast $num" "Proxy run incomplete — check the log"
+    fi
+  fi
+done
